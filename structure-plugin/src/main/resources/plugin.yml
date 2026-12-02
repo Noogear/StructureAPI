@@ -1,0 +1,6 @@
+name: StructureAPI
+version: 1.0.0
+main: com.aether.structure.plugin.StructureAPIPlugin
+api-version: '1.21.4'
+folia-supported: true
+description: Purified modular StructureAPI 1.0.0 for Paper & Folia (1.21.4 - 26.3)
