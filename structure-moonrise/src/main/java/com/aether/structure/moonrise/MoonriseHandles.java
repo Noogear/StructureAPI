@@ -1,20 +1,30 @@
 package com.aether.structure.moonrise;
 
+import io.papermc.paper.registry.RegistryAccess;
+import io.papermc.paper.registry.RegistryKey;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Registry;
+import org.bukkit.entity.SpawnCategory;
 import org.bukkit.generator.structure.Structure;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
 /** Package-private startup-cached MethodHandle & reflection bindings for Paper & Folia (1.21.4 - 26.3). */
 final class MoonriseHandles {
+
+    final boolean isFolia;
 
     final MethodHandle mhWorldHandle;
     final MethodHandle mhGetScheduler;
@@ -40,35 +50,90 @@ final class MoonriseHandles {
     final MethodHandle mhScheduleSave;
     final Object regionTypeChunkData;
 
-    final Constructor<?> ctorChunkPos;
-    final Constructor<?> ctorBlockPos;
-    final Constructor<?> ctorCompoundTag;
-    final Constructor<?> ctorListTag;
-    final Constructor<?> ctorSwampHutPiece;
-    final Constructor<?> ctorPiecesContainer;
-    final Constructor<?> ctorStructureStart;
-    final Constructor<?> ctorLongOpenHashSet;
+    final MethodHandle mhNewChunkPos;
+    final MethodHandle mhNewBlockPos;
+    final MethodHandle mhNewCompoundTag;
+    final MethodHandle mhNewListTag;
+    final MethodHandle mhNewSwampHutPiece;
+    final MethodHandle mhNewPiecesContainer;
+    final MethodHandle mhNewStructureStart;
+
+    // Exact-typed fastutil LongSet / LongIterator handles (zero-boxing, JIT-inlinable invokeExact)
+    final MethodHandle mhNewLongOpenHashSetExact; // ()Object
+    final MethodHandle mhLongSetAddExact;         // (Object, long)boolean
+    final MethodHandle mhLongSetIsEmptyExact;     // (Object)boolean
+    final MethodHandle mhLongSetIteratorExact;    // (Object)Object
+    final MethodHandle mhLongIterHasNextExact;    // (Object)boolean
+    final MethodHandle mhLongIterNextLongExact;   // (Object)long
+    final MethodHandle mhLongSetToArray;
+    final MethodHandle mhLongSetRemove;
+    final MethodHandle mhLongArrayTagGet;
 
     final Class<?> clsCompoundTag;
     final Class<?> clsByteArrayTag;
+    final Class<?> clsLongArrayTag;
     final Class<?> clsMobCategory;
-    final Method mTagGet, mTagPut, mTagPutString, mTagPutInt, mTagPutIntArray, mTagPutLongArray, mTagPutByteArray, mTagPutBoolean, mTagRemove;
-    final Method mByteArrayGetBytes;
-    final Method mStartCreateTag, mStartLoadStatic, mCtxFromLevel, mCtxTplMgr;
-    final Method mNbtWriteCompressed, mNbtReadCompressed, mNbtUnlimited;
-    final Method mCreateStructures, mGetMobsAt, mLevelGetBiome;
+    final Class<?> clsFieldSelector;
+
+    final MethodHandle mhTagGet;
+    final MethodHandle mhTagPut;
+    final MethodHandle mhTagPutString;
+    final MethodHandle mhTagPutInt;
+    final MethodHandle mhTagPutIntArray;
+    final MethodHandle mhTagPutLongArray;
+    final MethodHandle mhTagPutByteArray;
+    final MethodHandle mhTagPutBoolean;
+    final MethodHandle mhTagRemove;
+    final MethodHandle mhTagKeySet;
+    final MethodHandle mhByteArrayGetBytes;
+
+    final MethodHandle mhStartCreateTag;
+    final MethodHandle mhStartLoadStatic;
+    final MethodHandle mhCtxFromLevel;
+    final MethodHandle mhCtxTplMgr;
+    final MethodHandle mhNbtWriteCompressed;
+    final MethodHandle mhNbtReadCompressed;
+    final MethodHandle mhNbtUnlimited;
+    final MethodHandle mhCreateStructures;
+    final MethodHandle mhGetMobsAt;
+    final MethodHandle mhLevelGetBiome;
     final boolean getMobsAtUsesLevel;
 
     final Field fStructureCheck, fLoadedChunksSafe, fChunksWithoutStarts;
-    final Method mStructureCheckOnLoad, mSyncMapCompute;
+    final MethodHandle mhStructureCheckOnLoad;
+    final MethodHandle mhSyncMapCompute;
 
-    final Method mScanChunk;
+    final MethodHandle mhScanChunk;
     final Constructor<?> ctorFieldSelector;
     final Constructor<?> ctorCollectFields;
     final Object compoundTagType;
-    final Method mCollectFieldsResult;
+    final MethodHandle mhCollectFieldsResult;
+
+    final MethodHandle mhWeightedUnwrap;
+    final EnumMap<SpawnCategory, Object> mobCategoryMap = new EnumMap<>(SpawnCategory.class);
+
+    // Lazily cached MethodHandles for queryNaturalSpawns item extraction (zero per-call getMethod)
+    volatile MethodHandle mhWeightedItemValue; // (Object)Object or null if item is already SpawnerData
+    volatile boolean weightedItemResolved = false;
+    volatile MethodHandle mhSpawnerDataType;   // (Object)Object
+
+    // Hot-path caches for structure registry resolution
+    final Registry<Structure> structureRegistry;
+    final ConcurrentHashMap<NamespacedKey, Object> nmsByKey = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Object, NamespacedKey> keyByNms = new ConcurrentHashMap<>();
+
+    // Cached MethodHandles for overlay hook
+    final MethodHandle mhBlockPosGetXExact, mhBlockPosGetYExact, mhBlockPosGetZExact;
+    final Object invalidStart;
 
     MoonriseHandles() throws Exception {
+        boolean folia = false;
+        try {
+            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
+            folia = true;
+        } catch (ClassNotFoundException ignored) {}
+        this.isFolia = folia;
+
         MethodHandles.Lookup lookup = MethodHandles.lookup();
 
         Class<?> clsCraftWorld = Class.forName("org.bukkit.craftbukkit.CraftWorld");
@@ -89,9 +154,13 @@ final class MoonriseHandles {
         Class<?> clsRegionType = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO$RegionFileType");
         this.clsCompoundTag = Class.forName("net.minecraft.nbt.CompoundTag");
         this.clsByteArrayTag = Class.forName("net.minecraft.nbt.ByteArrayTag");
+        this.clsLongArrayTag = Class.forName("net.minecraft.nbt.LongArrayTag");
         Class<?> clsTag = Class.forName("net.minecraft.nbt.Tag");
         Class<?> clsListTag = Class.forName("net.minecraft.nbt.ListTag");
         this.clsMobCategory = Class.forName("net.minecraft.world.entity.MobCategory");
+        Class<?> clsLongOpenHashSet = Class.forName("it.unimi.dsi.fastutil.longs.LongOpenHashSet");
+        Class<?> clsLongSet = Class.forName("it.unimi.dsi.fastutil.longs.LongSet");
+        Class<?> clsLongIter = Class.forName("it.unimi.dsi.fastutil.longs.LongIterator");
 
         this.mhWorldHandle = lookup.unreflect(clsCraftWorld.getMethod("getHandle"));
         this.mhGetScheduler = lookup.unreflect(clsServerLevel.getMethod("moonrise$getChunkTaskScheduler"));
@@ -128,47 +197,67 @@ final class MoonriseHandles {
         this.mhScheduleSave = lookup.unreflect(clsRegionIO.getMethod("scheduleSave",
                 clsServerLevel, int.class, int.class, clsCompoundTag, clsRegionType));
 
-        this.ctorChunkPos = clsChunkPos.getConstructor(int.class, int.class);
-        this.ctorBlockPos = clsBlockPos.getConstructor(int.class, int.class, int.class);
-        this.ctorCompoundTag = clsCompoundTag.getConstructor();
-        this.ctorListTag = clsListTag.getConstructor();
-        this.ctorSwampHutPiece = clsSwampHutPiece.getConstructor(clsCompoundTag);
-        this.ctorPiecesContainer = clsPiecesContainer.getConstructor(List.class);
-        this.ctorStructureStart = clsStructureStart.getConstructor(clsStructure, clsChunkPos, int.class, clsPiecesContainer);
-        this.ctorLongOpenHashSet = Class.forName("it.unimi.dsi.fastutil.longs.LongOpenHashSet").getConstructor();
+        this.mhNewChunkPos = lookup.unreflectConstructor(clsChunkPos.getConstructor(int.class, int.class));
+        this.mhNewBlockPos = lookup.unreflectConstructor(clsBlockPos.getConstructor(int.class, int.class, int.class));
+        this.mhNewCompoundTag = lookup.unreflectConstructor(clsCompoundTag.getConstructor());
+        this.mhNewListTag = lookup.unreflectConstructor(clsListTag.getConstructor());
+        this.mhNewSwampHutPiece = lookup.unreflectConstructor(clsSwampHutPiece.getConstructor(clsCompoundTag));
+        this.mhNewPiecesContainer = lookup.unreflectConstructor(clsPiecesContainer.getConstructor(List.class));
+        this.mhNewStructureStart = lookup.unreflectConstructor(clsStructureStart.getConstructor(clsStructure, clsChunkPos, int.class, clsPiecesContainer));
 
-        this.mTagGet = clsCompoundTag.getMethod("get", String.class);
-        this.mTagPut = clsCompoundTag.getMethod("put", String.class, clsTag);
-        this.mTagPutString = clsCompoundTag.getMethod("putString", String.class, String.class);
-        this.mTagPutInt = clsCompoundTag.getMethod("putInt", String.class, int.class);
-        this.mTagPutIntArray = clsCompoundTag.getMethod("putIntArray", String.class, int[].class);
-        this.mTagPutLongArray = clsCompoundTag.getMethod("putLongArray", String.class, long[].class);
-        this.mTagPutByteArray = clsCompoundTag.getMethod("putByteArray", String.class, byte[].class);
-        this.mTagPutBoolean = clsCompoundTag.getMethod("putBoolean", String.class, boolean.class);
-        this.mTagRemove = clsCompoundTag.getMethod("remove", String.class);
-        this.mByteArrayGetBytes = clsByteArrayTag.getMethod("getAsByteArray");
+        this.mhNewLongOpenHashSetExact = lookup.unreflectConstructor(clsLongOpenHashSet.getConstructor())
+                .asType(MethodType.methodType(Object.class));
+        this.mhLongSetAddExact = lookup.unreflect(clsLongOpenHashSet.getMethod("add", long.class))
+                .asType(MethodType.methodType(boolean.class, Object.class, long.class));
+        this.mhLongSetIsEmptyExact = lookup.unreflect(clsLongSet.getMethod("isEmpty"))
+                .asType(MethodType.methodType(boolean.class, Object.class));
+        this.mhLongSetIteratorExact = lookup.unreflect(clsLongSet.getMethod("iterator"))
+                .asType(MethodType.methodType(Object.class, Object.class));
+        this.mhLongIterHasNextExact = lookup.unreflect(clsLongIter.getMethod("hasNext"))
+                .asType(MethodType.methodType(boolean.class, Object.class));
+        this.mhLongIterNextLongExact = lookup.unreflect(clsLongIter.getMethod("nextLong"))
+                .asType(MethodType.methodType(long.class, Object.class));
+
+        this.mhLongSetToArray = lookup.unreflect(clsLongSet.getMethod("toLongArray"));
+        this.mhLongSetRemove = lookup.unreflect(clsLongSet.getMethod("remove", long.class));
+        this.mhLongArrayTagGet = lookup.unreflect(clsLongArrayTag.getMethod("getAsLongArray"));
+
+        this.mhTagGet = lookup.unreflect(clsCompoundTag.getMethod("get", String.class));
+        this.mhTagPut = lookup.unreflect(clsCompoundTag.getMethod("put", String.class, clsTag));
+        this.mhTagPutString = lookup.unreflect(clsCompoundTag.getMethod("putString", String.class, String.class));
+        this.mhTagPutInt = lookup.unreflect(clsCompoundTag.getMethod("putInt", String.class, int.class));
+        this.mhTagPutIntArray = lookup.unreflect(clsCompoundTag.getMethod("putIntArray", String.class, int[].class));
+        this.mhTagPutLongArray = lookup.unreflect(clsCompoundTag.getMethod("putLongArray", String.class, long[].class));
+        this.mhTagPutByteArray = lookup.unreflect(clsCompoundTag.getMethod("putByteArray", String.class, byte[].class));
+        this.mhTagPutBoolean = lookup.unreflect(clsCompoundTag.getMethod("putBoolean", String.class, boolean.class));
+        this.mhTagRemove = lookup.unreflect(clsCompoundTag.getMethod("remove", String.class));
+        Method mKeySet;
+        try { mKeySet = clsCompoundTag.getMethod("keySet"); }
+        catch (NoSuchMethodException e) { mKeySet = clsCompoundTag.getMethod("getAllKeys"); }
+        this.mhTagKeySet = lookup.unreflect(mKeySet);
+        this.mhByteArrayGetBytes = lookup.unreflect(clsByteArrayTag.getMethod("getAsByteArray"));
 
         Class<?> clsSerCtx = Class.forName("net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext");
-        this.mCtxFromLevel = clsSerCtx.getMethod("fromLevel", clsServerLevel);
-        this.mCtxTplMgr = clsSerCtx.getMethod("structureTemplateManager");
-        this.mStartCreateTag = clsStructureStart.getMethod("createTag", clsSerCtx, clsChunkPos);
-        this.mStartLoadStatic = clsStructureStart.getMethod("loadStaticStart", clsSerCtx, clsCompoundTag, long.class);
+        this.mhCtxFromLevel = lookup.unreflect(clsSerCtx.getMethod("fromLevel", clsServerLevel));
+        this.mhCtxTplMgr = lookup.unreflect(clsSerCtx.getMethod("structureTemplateManager"));
+        this.mhStartCreateTag = lookup.unreflect(clsStructureStart.getMethod("createTag", clsSerCtx, clsChunkPos));
+        this.mhStartLoadStatic = lookup.unreflect(clsStructureStart.getMethod("loadStaticStart", clsSerCtx, clsCompoundTag, long.class));
 
         Class<?> clsNbtIo = Class.forName("net.minecraft.nbt.NbtIo");
         Class<?> clsNbtAcc = Class.forName("net.minecraft.nbt.NbtAccounter");
-        this.mNbtWriteCompressed = clsNbtIo.getMethod("writeCompressed", clsCompoundTag, java.io.OutputStream.class);
-        this.mNbtReadCompressed = clsNbtIo.getMethod("readCompressed", java.io.InputStream.class, clsNbtAcc);
-        this.mNbtUnlimited = clsNbtAcc.getMethod("unlimitedHeap");
+        this.mhNbtWriteCompressed = lookup.unreflect(clsNbtIo.getMethod("writeCompressed", clsCompoundTag, java.io.OutputStream.class));
+        this.mhNbtReadCompressed = lookup.unreflect(clsNbtIo.getMethod("readCompressed", java.io.InputStream.class, clsNbtAcc));
+        this.mhNbtUnlimited = lookup.unreflect(clsNbtAcc.getMethod("unlimitedHeap"));
 
         Class<?> clsStructMgr = Class.forName("net.minecraft.world.level.StructureManager");
         this.fStructureCheck = clsStructMgr.getDeclaredField("structureCheck");
         this.fStructureCheck.setAccessible(true);
         Class<?> clsStructCheck = Class.forName("net.minecraft.world.level.levelgen.structure.StructureCheck");
-        this.mStructureCheckOnLoad = clsStructCheck.getMethod("onStructureLoad", clsChunkPos, Map.class);
+        this.mhStructureCheckOnLoad = lookup.unreflect(clsStructCheck.getMethod("onStructureLoad", clsChunkPos, Map.class));
         this.fLoadedChunksSafe = clsStructCheck.getDeclaredField("loadedChunksSafe");
         this.fLoadedChunksSafe.setAccessible(true);
-        this.mSyncMapCompute = Class.forName("ca.spottedleaf.moonrise.common.map.SynchronisedLong2ObjectMap")
-                .getMethod("compute", long.class, BiFunction.class);
+        this.mhSyncMapCompute = lookup.unreflect(Class.forName("ca.spottedleaf.moonrise.common.map.SynchronisedLong2ObjectMap")
+                .getMethod("compute", long.class, BiFunction.class));
         Field tmpNoStarts = null;
         try { tmpNoStarts = clsStructCheck.getDeclaredField("chunksWithoutStartsInStorage"); tmpNoStarts.setAccessible(true); }
         catch (NoSuchFieldException ignored) {}
@@ -181,25 +270,117 @@ final class MoonriseHandles {
         boolean usesLvl;
         try { tmpGetMobs = clsChunkGen.getMethod("getMobsAt", clsLevel, clsStructMgr, clsMobCategory, clsBlockPos); usesLvl = true; }
         catch (NoSuchMethodException e) { tmpGetMobs = clsChunkGen.getMethod("getMobsAt", clsHolder, clsStructMgr, clsMobCategory, clsBlockPos); usesLvl = false; }
-        this.mGetMobsAt = tmpGetMobs;
+        this.mhGetMobsAt = lookup.unreflect(tmpGetMobs);
         this.getMobsAtUsesLevel = usesLvl;
-        this.mLevelGetBiome = clsServerLevel.getMethod("getBiome", clsBlockPos);
-        this.mCreateStructures = clsChunkGen.getMethod("createStructures",
+        this.mhLevelGetBiome = lookup.unreflect(clsServerLevel.getMethod("getBiome", clsBlockPos));
+        this.mhCreateStructures = lookup.unreflect(clsChunkGen.getMethod("createStructures",
                 Class.forName("net.minecraft.core.RegistryAccess"),
                 Class.forName("net.minecraft.world.level.chunk.ChunkGeneratorStructureState"),
                 clsStructMgr, clsChunkAccess,
                 Class.forName("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager"),
-                Class.forName("net.minecraft.resources.ResourceKey"));
+                Class.forName("net.minecraft.resources.ResourceKey")));
 
         Class<?> clsScanAccess = Class.forName("net.minecraft.world.level.chunk.storage.ChunkScanAccess");
         Class<?> clsStreamVisitor = Class.forName("net.minecraft.nbt.StreamTagVisitor");
-        this.mScanChunk = clsScanAccess.getMethod("scanChunk", clsChunkPos, clsStreamVisitor);
-        Class<?> clsFieldSelector = Class.forName("net.minecraft.nbt.visitors.FieldSelector");
+        this.mhScanChunk = lookup.unreflect(clsScanAccess.getMethod("scanChunk", clsChunkPos, clsStreamVisitor));
+        this.clsFieldSelector = Class.forName("net.minecraft.nbt.visitors.FieldSelector");
         Class<?> clsTagType = Class.forName("net.minecraft.nbt.TagType");
         this.ctorFieldSelector = clsFieldSelector.getConstructor(clsTagType, String.class);
         Class<?> clsCollectFields = Class.forName("net.minecraft.nbt.visitors.CollectFields");
         this.ctorCollectFields = clsCollectFields.getConstructor(Array.newInstance(clsFieldSelector, 0).getClass());
         this.compoundTagType = clsCompoundTag.getField("TYPE").get(null);
-        this.mCollectFieldsResult = clsCollectFields.getMethod("getResult");
+        this.mhCollectFieldsResult = lookup.unreflect(clsCollectFields.getMethod("getResult"));
+
+        this.mhWeightedUnwrap = lookup.unreflect(tmpGetMobs.getReturnType().getMethod("unwrap"));
+        for (SpawnCategory cat : SpawnCategory.values()) {
+            String mcCat = switch (cat) {
+                case MONSTER -> "MONSTER";
+                case ANIMAL -> "CREATURE";
+                case AMBIENT -> "AMBIENT";
+                case AXOLOTL -> "AXOLOTLS";
+                case WATER_ANIMAL -> "WATER_CREATURE";
+                case WATER_AMBIENT -> "WATER_AMBIENT";
+                case WATER_UNDERGROUND_CREATURE -> "UNDERGROUND_WATER_CREATURE";
+                default -> "MISC";
+            };
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object eVal = Enum.valueOf((Class<Enum>) clsMobCategory, mcCat);
+            mobCategoryMap.put(cat, eVal);
+        }
+
+        this.mhBlockPosGetXExact = lookup.unreflect(clsBlockPos.getMethod("getX")).asType(MethodType.methodType(int.class, Object.class));
+        this.mhBlockPosGetYExact = lookup.unreflect(clsBlockPos.getMethod("getY")).asType(MethodType.methodType(int.class, Object.class));
+        this.mhBlockPosGetZExact = lookup.unreflect(clsBlockPos.getMethod("getZ")).asType(MethodType.methodType(int.class, Object.class));
+        this.invalidStart = clsStructureStart.getField("INVALID_START").get(null);
+
+        this.structureRegistry = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE);
+        for (Structure s : structureRegistry) {
+            NamespacedKey k = structureRegistry.getKey(s);
+            if (k != null) {
+                try {
+                    Object nms = mhBukkitToNmsStruct.invoke(s);
+                    if (nms != null) {
+                        nmsByKey.put(k, nms);
+                        keyByNms.put(nms, k);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    Object extractEntityType(Object weightedItem) throws Throwable {
+        if (!weightedItemResolved) {
+            synchronized (this) {
+                if (!weightedItemResolved) {
+                    MethodHandles.Lookup l = MethodHandles.lookup();
+                    Object sd = weightedItem;
+                    try {
+                        Method mv = weightedItem.getClass().getMethod("value");
+                        this.mhWeightedItemValue = l.unreflect(mv).asType(MethodType.methodType(Object.class, Object.class));
+                        sd = this.mhWeightedItemValue.invokeExact(weightedItem);
+                    } catch (NoSuchMethodException ignored) {
+                        this.mhWeightedItemValue = null;
+                    }
+                    try {
+                        Method mt = sd.getClass().getMethod("type");
+                        this.mhSpawnerDataType = l.unreflect(mt).asType(MethodType.methodType(Object.class, Object.class));
+                    } catch (NoSuchMethodException e) {
+                        Field ft = sd.getClass().getField("type");
+                        this.mhSpawnerDataType = l.unreflectGetter(ft).asType(MethodType.methodType(Object.class, Object.class));
+                    }
+                    this.weightedItemResolved = true;
+                }
+            }
+        }
+        Object sd = mhWeightedItemValue != null ? mhWeightedItemValue.invokeExact(weightedItem) : weightedItem;
+        return mhSpawnerDataType.invokeExact(sd);
+    }
+
+    Object resolveNms(NamespacedKey key) throws Throwable {
+        if (key == null) return null;
+        Object cached = nmsByKey.get(key);
+        if (cached != null) return cached;
+        Structure b = structureRegistry.get(key);
+        if (b == null) return null;
+        Object nms = mhBukkitToNmsStruct.invoke(b);
+        if (nms != null) {
+            nmsByKey.put(key, nms);
+            keyByNms.put(nms, key);
+        }
+        return nms;
+    }
+
+    NamespacedKey resolveKey(Object nmsStruct) throws Throwable {
+        if (nmsStruct == null) return null;
+        NamespacedKey cached = keyByNms.get(nmsStruct);
+        if (cached != null) return cached;
+        Structure b = (Structure) mhNmsToBukkitStruct.invoke(nmsStruct);
+        if (b == null) return null;
+        NamespacedKey k = structureRegistry.getKey(b);
+        if (k != null) {
+            keyByNms.put(nmsStruct, k);
+            nmsByKey.put(k, nmsStruct);
+        }
+        return k;
     }
 }

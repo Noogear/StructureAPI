@@ -3,15 +3,12 @@ package com.aether.structure.moonrise;
 import com.aether.structure.api.model.StructureBox;
 import com.aether.structure.api.spi.OverlayBackend;
 import com.aether.structure.api.OverlayHandle;
-import io.papermc.paper.registry.RegistryAccess;
-import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.world.WorldUnloadEvent;
-import org.bukkit.generator.structure.Structure;
 import org.bukkit.plugin.Plugin;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
@@ -105,7 +102,7 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
                 Field fLevel = clsStructMgr.getDeclaredField("level"), fWorldOpts = clsStructMgr.getDeclaredField("worldOptions"), fStructCheck = clsStructMgr.getDeclaredField("structureCheck");
                 fLevel.setAccessible(true); fWorldOpts.setAccessible(true); fStructCheck.setAccessible(true);
                 Class<?> proxyCls = getOrGenerateProxyClass(clsStructMgr);
-                StructureOverlayHook hook = new StructureOverlayHook();
+                StructureOverlayHook hook = new StructureOverlayHook(h);
                 Constructor<?> ctor = proxyCls.getConstructor(Class.forName("net.minecraft.world.level.LevelAccessor"), Class.forName("net.minecraft.world.level.levelgen.WorldOptions"), Class.forName("net.minecraft.world.level.levelgen.structure.StructureCheck"), StructureOverlayHook.class);
                 fStructMgr.set(serverLevel, ctor.newInstance(fLevel.get(origMgr), fWorldOpts.get(origMgr), fStructCheck.get(origMgr), hook));
                 return hook;
@@ -129,7 +126,10 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
         mv = cw.visitMethod(ACC_PUBLIC, "getAllStructuresAt", "(Lnet/minecraft/core/BlockPos;)Ljava/util/Map;", null, null);
         mv.visitCode(); mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, genName, "hook", hookDesc); mv.visitVarInsn(ALOAD, 0); mv.visitVarInsn(ALOAD, 1);
         mv.visitMethodInsn(INVOKESPECIAL, superName, "getAllStructuresAt", "(Lnet/minecraft/core/BlockPos;)Ljava/util/Map;", false);
-        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onGetAllStructuresAt", "(Ljava/util/Map;Ljava/lang/Object;)Ljava/util/Map;", false); mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getX", "()I", false);
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getY", "()I", false);
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getZ", "()I", false);
+        mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onGetAllStructuresAtCoords", "(Ljava/util/Map;III)Ljava/util/Map;", false); mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
         if (hasIntCoords) {
             mv = cw.visitMethod(ACC_PUBLIC, "getAllStructuresAt", "(III)Ljava/util/Map;", null, null);
             mv.visitCode(); mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, genName, "hook", hookDesc); mv.visitVarInsn(ALOAD, 0); mv.visitVarInsn(ILOAD, 1); mv.visitVarInsn(ILOAD, 2); mv.visitVarInsn(ILOAD, 3);
@@ -147,7 +147,10 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
         mv = cw.visitMethod(ACC_PUBLIC, "getStructureAt", getAtDesc, null, null);
         mv.visitCode(); mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, genName, "hook", hookDesc); mv.visitVarInsn(ALOAD, 0); mv.visitVarInsn(ALOAD, 1); mv.visitVarInsn(ALOAD, 2);
         mv.visitMethodInsn(INVOKESPECIAL, superName, "getStructureAt", getAtDesc, false);
-        mv.visitVarInsn(ALOAD, 1); mv.visitVarInsn(ALOAD, 2); mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onGetStructureAt", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getX", "()I", false);
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getY", "()I", false);
+        mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getZ", "()I", false);
+        mv.visitVarInsn(ALOAD, 2); mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onGetStructureAtCoords", "(Ljava/lang/Object;IIILjava/lang/Object;)Ljava/lang/Object;", false);
         mv.visitTypeInsn(CHECKCAST, "net/minecraft/world/level/levelgen/structure/StructureStart"); mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
@@ -158,23 +161,24 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
     }
 
     private Object resolveNms(NamespacedKey key) throws Throwable {
-        Structure b = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).get(key);
-        if (b == null) throw new IllegalArgumentException("Unknown structure: " + key);
-        return h.mhBukkitToNmsStruct.invoke(b);
+        Object nms = h.resolveNms(key);
+        if (nms == null) throw new IllegalArgumentException("Unknown structure: " + key);
+        return nms;
     }
 
-    private Object buildSyntheticStart(Object nmsStruct, StructureBox b) throws Exception {
-        Object tag = h.ctorCompoundTag.newInstance();
-        h.mTagPutInt.invoke(tag, "GD", 0);
-        h.mTagPutIntArray.invoke(tag, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
-        h.mTagPutInt.invoke(tag, "O", 0);
-        h.mTagPutInt.invoke(tag, "Width", Math.max(1, b.maxX() - b.minX() + 1));
-        h.mTagPutInt.invoke(tag, "Height", Math.max(1, b.maxY() - b.minY() + 1));
-        h.mTagPutInt.invoke(tag, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
-        h.mTagPutInt.invoke(tag, "HPos", b.minY());
-        h.mTagPutBoolean.invoke(tag, "Witch", true); h.mTagPutBoolean.invoke(tag, "Cat", true);
-        Object piece = h.ctorSwampHutPiece.newInstance(tag);
-        Object container = h.ctorPiecesContainer.newInstance(List.of(piece));
-        return h.ctorStructureStart.newInstance(nmsStruct, h.ctorChunkPos.newInstance(b.minChunkX(), b.minChunkZ()), 0, container);
+    private Object buildSyntheticStart(Object nmsStruct, StructureBox b) throws Throwable {
+        Object tag = h.mhNewCompoundTag.invoke();
+        h.mhTagPutInt.invoke(tag, "GD", 0);
+        h.mhTagPutIntArray.invoke(tag, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
+        h.mhTagPutInt.invoke(tag, "O", 0);
+        h.mhTagPutInt.invoke(tag, "Width", Math.max(1, b.maxX() - b.minX() + 1));
+        h.mhTagPutInt.invoke(tag, "Height", Math.max(1, b.maxY() - b.minY() + 1));
+        h.mhTagPutInt.invoke(tag, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
+        h.mhTagPutInt.invoke(tag, "HPos", b.minY());
+        h.mhTagPutBoolean.invoke(tag, "Witch", true);
+        h.mhTagPutBoolean.invoke(tag, "Cat", true);
+        Object piece = h.mhNewSwampHutPiece.invoke(tag);
+        Object container = h.mhNewPiecesContainer.invoke(List.of(piece));
+        return h.mhNewStructureStart.invoke(nmsStruct, h.mhNewChunkPos.invoke(b.minChunkX(), b.minChunkZ()), 0, container);
     }
 }

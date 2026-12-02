@@ -4,8 +4,6 @@ import com.aether.structure.api.StructureSnapshot;
 import com.aether.structure.api.model.*;
 import com.aether.structure.api.spi.MutationOp;
 import com.aether.structure.api.spi.PersistenceBackend;
-import io.papermc.paper.registry.RegistryAccess;
-import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.NamespacedKey;
@@ -14,12 +12,10 @@ import org.bukkit.entity.SpawnCategory;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.world.ChunkLoadEvent;
-import org.bukkit.generator.structure.Structure;
 import org.bukkit.plugin.Plugin;
 
 import java.io.*;
 import java.lang.reflect.Array;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.util.*;
@@ -35,8 +31,10 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
     private final Plugin plugin;
     private final MoonriseHandles h;
     private final int maxConcurrentColdIo;
-    private record InFlightCold(StructureScope scope, MutationOp op) {}
+
+    private record InFlightCold(StructureScope scope, ChunkCoord origin, MutationOp op) {}
     private final ConcurrentHashMap<String, InFlightCold> inFlightCold = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<Void>> coldChunkChains = new ConcurrentHashMap<>();
 
     MoonrisePersistenceBackend(Plugin plugin, MoonriseHandles handles, int maxConcurrentColdIo) {
         this.plugin = Objects.requireNonNull(plugin);
@@ -58,21 +56,29 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         for (Chunk c : world.getLoadedChunks()) coords.add(new ChunkCoord(c.getX(), c.getZ()));
         Path regionDir = resolveRegionDir(world);
         if (regionDir != null && Files.isDirectory(regionDir)) {
+            List<Path> mcaFiles = new ArrayList<>();
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(regionDir, "r.*.*.mca")) {
-                byte[] header = new byte[4096];
-                for (Path file : ds) {
-                    Matcher m = MCA_NAME.matcher(file.getFileName().toString());
-                    if (!m.matches()) continue;
-                    int rx = Integer.parseInt(m.group(1)), rz = Integer.parseInt(m.group(2));
-                    try (InputStream in = Files.newInputStream(file)) {
-                        if (in.readNBytes(header, 0, 4096) < 4096) continue;
-                        ByteBuffer bb = ByteBuffer.wrap(header);
-                        for (int idx = 0; idx < 1024; idx++) {
-                            if (bb.getInt(idx * 4) != 0) coords.add(new ChunkCoord((rx << 5) | (idx & 31), (rz << 5) | ((idx >> 5) & 31)));
-                        }
-                    } catch (IOException ignored) {}
-                }
+                for (Path file : ds) mcaFiles.add(file);
             } catch (IOException ignored) {}
+            if (!mcaFiles.isEmpty()) {
+                var stream = mcaFiles.size() >= 8 ? mcaFiles.parallelStream() : mcaFiles.stream();
+                List<List<ChunkCoord>> perFile = stream.map(file -> {
+                    Matcher m = MCA_NAME.matcher(file.getFileName().toString());
+                    if (!m.matches()) return List.<ChunkCoord>of();
+                    int rx = Integer.parseInt(m.group(1)), rz = Integer.parseInt(m.group(2));
+                    byte[] header = new byte[4096];
+                    try (InputStream in = Files.newInputStream(file)) {
+                        if (in.readNBytes(header, 0, 4096) < 4096) return List.<ChunkCoord>of();
+                        ByteBuffer bb = ByteBuffer.wrap(header);
+                        List<ChunkCoord> local = new ArrayList<>(256);
+                        for (int idx = 0; idx < 1024; idx++) {
+                            if (bb.getInt(idx * 4) != 0) local.add(new ChunkCoord((rx << 5) | (idx & 31), (rz << 5) | ((idx >> 5) & 31)));
+                        }
+                        return local;
+                    } catch (IOException ignored) { return List.<ChunkCoord>of(); }
+                }).toList();
+                for (List<ChunkCoord> batch : perFile) coords.addAll(batch);
+            }
         }
         return List.copyOf(coords);
     }
@@ -86,6 +92,16 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         return Files.isDirectory(legacy) ? legacy : null;
     }
 
+    private static ChunkCoord resolveOriginChunk(StructureScope scope, List<ChunkCoord> eligible) {
+        StructureBox box = scope.boundingBox();
+        ChunkCoord minCorner = new ChunkCoord(box.minChunkX(), box.minChunkZ());
+        List<ChunkCoord> pool = (eligible != null && !eligible.isEmpty()) ? eligible : scope.chunks();
+        for (ChunkCoord cc : pool) {
+            if (cc.equals(minCorner)) return minCorner;
+        }
+        return pool.get(0);
+    }
+
     @Override public CompletableFuture<OperationReport> execute(World world, StructureScope scope, MutationOp op, ExecutionStrategy strategy) {
         long startNs = System.nanoTime();
         List<ChunkCoord> targets = scope.chunks();
@@ -93,39 +109,62 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         AtomicInteger hotCount = new AtomicInteger(), coldCount = new AtomicInteger(), raceCount = new AtomicInteger(), skippedCount = new AtomicInteger();
         AtomicInteger remaining = new AtomicInteger(targets.size());
         CompletableFuture<OperationReport> done = new CompletableFuture<>();
-        Runnable tickDone = () -> { if (remaining.decrementAndGet() == 0) done.complete(new OperationReport(targets.size(), hotCount.get(), coldCount.get(), raceCount.get(), skippedCount.get(), (System.nanoTime() - startNs) / 1_000_000L)); };
+        Runnable tickDone = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                done.complete(new OperationReport(targets.size(), hotCount.get(), coldCount.get(), raceCount.get(), skippedCount.get(), (System.nanoTime() - startNs) / 1_000_000L));
+            }
+        };
 
         try {
             Object serverLevel = h.mhWorldHandle.invoke(world);
             Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(serverLevel));
             StructureBox box = scope.boundingBox();
-            long originKey = ChunkCoord.pack(box.minChunkX(), box.minChunkZ());
-            Map<Long, List<ChunkCoord>> hotByRegion = new HashMap<>();
+
+            // On Folia, schedule per-chunk so we never mutate a chunk belonging to a different dynamic ThreadedRegion.
+            // On Paper, batch by 16x16 bucket to minimize scheduler task overhead.
+            Map<Long, List<ChunkCoord>> hotByBucket = new LinkedHashMap<>();
             List<ChunkCoord> coldChunks = new ArrayList<>();
+            List<ChunkCoord> resetColdChunks = new ArrayList<>();
+            List<ChunkCoord> eligibleChunks = new ArrayList<>(targets.size());
 
             for (ChunkCoord cc : targets) {
                 boolean isHot = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z()) != null;
                 if (isHot) {
                     if (strategy == ExecutionStrategy.DISK_ONLY) { skippedCount.incrementAndGet(); tickDone.run(); }
-                    else hotByRegion.computeIfAbsent(ChunkCoord.pack(cc.x() >> 4, cc.z() >> 4), k -> new ArrayList<>()).add(cc);
+                    else {
+                        eligibleChunks.add(cc);
+                        long bucketKey = h.isFolia ? cc.packed() : ChunkCoord.pack(cc.x() >> 4, cc.z() >> 4);
+                        hotByBucket.computeIfAbsent(bucketKey, k -> new ArrayList<>()).add(cc);
+                    }
                 } else {
                     if (strategy == ExecutionStrategy.MEMORY_ONLY) { skippedCount.incrementAndGet(); tickDone.run(); }
                     else if (op instanceof MutationOp.ResetVanilla) {
-                        world.getChunkAtAsync(cc.x(), cc.z(), true).thenAccept(chunk ->
-                            Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                                try {
-                                    Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                                    Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
-                                    if (ca != null) { applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, op); hotCount.incrementAndGet(); }
-                                    else skippedCount.incrementAndGet();
-                                } catch (Throwable t) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
-                            })
-                        );
-                    } else coldChunks.add(cc);
+                        eligibleChunks.add(cc);
+                        resetColdChunks.add(cc);
+                    } else {
+                        eligibleChunks.add(cc);
+                        coldChunks.add(cc);
+                    }
                 }
             }
 
-            for (List<ChunkCoord> batch : hotByRegion.values()) {
+            ChunkCoord origin = resolveOriginChunk(scope, eligibleChunks);
+            long originKey = origin.packed();
+
+            for (ChunkCoord cc : resetColdChunks) {
+                world.getChunkAtAsync(cc.x(), cc.z(), true).thenAccept(chunk ->
+                    Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
+                        try {
+                            Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
+                            Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
+                            if (ca != null) { applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op); hotCount.incrementAndGet(); }
+                            else skippedCount.incrementAndGet();
+                        } catch (Throwable t) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
+                    })
+                );
+            }
+
+            for (List<ChunkCoord> batch : hotByBucket.values()) {
                 ChunkCoord rep = batch.get(0);
                 Bukkit.getRegionScheduler().execute(plugin, world, rep.x(), rep.z(), () -> {
                     for (ChunkCoord cc : batch) {
@@ -133,18 +172,9 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                         try {
                             Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
                             Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
-                            if (ca != null) { applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, op); hotCount.incrementAndGet(); handled = true; }
+                            if (ca != null) { applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op); hotCount.incrementAndGet(); handled = true; }
                             else if (strategy == ExecutionStrategy.HYBRID && !(op instanceof MutationOp.ResetVanilla)) {
-                                BiConsumer<Object, Throwable> fb = (tag, err) -> {
-                                    try {
-                                        if (err == null && tag != null && applyColdOp(tag, cc.x(), cc.z(), originKey, box, op)) {
-                                            h.mhScheduleSave.invoke(serverLevel, cc.x(), cc.z(), tag, h.regionTypeChunkData);
-                                            if (cc.x() == box.minChunkX() && cc.z() == box.minChunkZ()) invalidateStructureCheckCache(serverLevel, originKey);
-                                            coldCount.incrementAndGet();
-                                        } else skippedCount.incrementAndGet();
-                                    } catch (Throwable ignored) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
-                                };
-                                h.mhLoadDataAsync.invoke(serverLevel, cc.x(), cc.z(), h.regionTypeChunkData, fb, false);
+                                dispatchColdSerialized(world, serverLevel, holderMgr, cc, scope, origin, originKey, box, op, null, coldCount, raceCount, skippedCount, tickDone);
                                 continue;
                             } else if (op instanceof MutationOp.ResetVanilla) {
                                 world.getChunkAtAsync(cc.x(), cc.z(), true).thenAccept(chunk ->
@@ -152,7 +182,7 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                                         try {
                                             Object h2 = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
                                             Object ca2 = h2 != null ? h.mhHolderCurrentChunk.invoke(h2) : null;
-                                            if (ca2 != null) { applyHotOp(serverLevel, ca2, cc.x(), cc.z(), scope, op); hotCount.incrementAndGet(); }
+                                            if (ca2 != null) { applyHotOp(serverLevel, ca2, cc.x(), cc.z(), scope, origin, op); hotCount.incrementAndGet(); }
                                             else skippedCount.incrementAndGet();
                                         } catch (Throwable ignored) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
                                     })
@@ -166,40 +196,92 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
             }
 
             if (!coldChunks.isEmpty()) {
-                Semaphore ioSem = new Semaphore(maxConcurrentColdIo);
+                AsyncLimiter limiter = new AsyncLimiter(maxConcurrentColdIo);
                 for (ChunkCoord cc : coldChunks) {
-                    String fkey = world.getName() + ":" + cc.x() + ":" + cc.z();
-                    inFlightCold.put(fkey, new InFlightCold(scope, op));
-                    ioSem.acquireUninterruptibly();
-                    try {
-                        BiConsumer<Object, Throwable> cb = (tag, err) -> {
-                            try {
-                                if (err != null || tag == null) { inFlightCold.remove(fkey); skippedCount.incrementAndGet(); tickDone.run(); return; }
-                                Object holderNow = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                                if (holderNow != null) {
-                                    if (inFlightCold.remove(fkey) != null) {
-                                        raceCount.incrementAndGet();
-                                        Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                                            try { Object ca = h.mhHolderCurrentChunk.invoke(holderNow); if (ca != null) applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, op); }
-                                            catch (Throwable ignored) {} finally { tickDone.run(); }
-                                        });
-                                    } else { raceCount.incrementAndGet(); tickDone.run(); }
-                                    return;
-                                }
-                                if (applyColdOp(tag, cc.x(), cc.z(), originKey, box, op)) {
-                                    h.mhScheduleSave.invoke(serverLevel, cc.x(), cc.z(), tag, h.regionTypeChunkData);
-                                    if (cc.x() == box.minChunkX() && cc.z() == box.minChunkZ()) invalidateStructureCheckCache(serverLevel, originKey);
-                                    coldCount.incrementAndGet();
-                                } else skippedCount.incrementAndGet();
-                                inFlightCold.remove(fkey); tickDone.run();
-                            } catch (Throwable t) { inFlightCold.remove(fkey); skippedCount.incrementAndGet(); tickDone.run(); } finally { ioSem.release(); }
-                        };
-                        h.mhLoadDataAsync.invoke(serverLevel, cc.x(), cc.z(), h.regionTypeChunkData, cb, false);
-                    } catch (Throwable t) { ioSem.release(); inFlightCold.remove(fkey); skippedCount.incrementAndGet(); tickDone.run(); }
+                    dispatchColdSerialized(world, serverLevel, holderMgr, cc, scope, origin, originKey, box, op, limiter, coldCount, raceCount, skippedCount, tickDone);
                 }
             }
         } catch (Throwable t) { done.completeExceptionally(t); }
         return done;
+    }
+
+    private static final class AsyncLimiter {
+        private final int max;
+        private final AtomicInteger active = new AtomicInteger();
+        private final ConcurrentLinkedQueue<Runnable> queue = new ConcurrentLinkedQueue<>();
+        AsyncLimiter(int max) { this.max = max; }
+        void submit(Runnable task) {
+            queue.add(task);
+            drain();
+        }
+        void release() {
+            active.decrementAndGet();
+            drain();
+        }
+        private void drain() {
+            while (true) {
+                int cur = active.get();
+                if (cur >= max) return;
+                Runnable next = queue.poll();
+                if (next == null) return;
+                if (active.compareAndSet(cur, cur + 1)) {
+                    next.run();
+                } else {
+                    queue.add(next);
+                }
+            }
+        }
+    }
+
+    private void dispatchColdSerialized(World world, Object serverLevel, Object holderMgr, ChunkCoord cc,
+                                        StructureScope scope, ChunkCoord origin, long originKey, StructureBox box,
+                                        MutationOp op, AsyncLimiter limiter,
+                                        AtomicInteger coldCount, AtomicInteger raceCount, AtomicInteger skippedCount,
+                                        Runnable tickDone) {
+        String fkey = world.getName() + ":" + cc.x() + ":" + cc.z();
+        CompletableFuture<Void> myTurn = new CompletableFuture<>();
+        CompletableFuture<Void> prev = coldChunkChains.put(fkey, myTurn);
+        Runnable startIo = () -> {
+            inFlightCold.put(fkey, new InFlightCold(scope, origin, op));
+            Runnable release = () -> {
+                if (limiter != null) limiter.release();
+                myTurn.complete(null);
+                coldChunkChains.remove(fkey, myTurn);
+                tickDone.run();
+            };
+            try {
+                BiConsumer<Object, Throwable> cb = (tag, err) -> {
+                    try {
+                        if (err != null || tag == null) { inFlightCold.remove(fkey); skippedCount.incrementAndGet(); release.run(); return; }
+                        Object holderNow = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
+                        if (holderNow != null) {
+                            if (inFlightCold.remove(fkey) != null) {
+                                raceCount.incrementAndGet();
+                                Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
+                                    try { Object ca = h.mhHolderCurrentChunk.invoke(holderNow); if (ca != null) applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op); }
+                                    catch (Throwable ignored) {} finally { release.run(); }
+                                });
+                            } else { raceCount.incrementAndGet(); release.run(); }
+                            return;
+                        }
+                        if (applyColdOp(tag, cc.x(), cc.z(), origin, originKey, box, op)) {
+                            h.mhScheduleSave.invoke(serverLevel, cc.x(), cc.z(), tag, h.regionTypeChunkData);
+                            if (cc.equals(origin)) invalidateStructureCheckCache(serverLevel, originKey);
+                            coldCount.incrementAndGet();
+                        } else skippedCount.incrementAndGet();
+                        inFlightCold.remove(fkey);
+                        release.run();
+                    } catch (Throwable t) { inFlightCold.remove(fkey); skippedCount.incrementAndGet(); release.run(); }
+                };
+                h.mhLoadDataAsync.invoke(serverLevel, cc.x(), cc.z(), h.regionTypeChunkData, cb, false);
+            } catch (Throwable t) { inFlightCold.remove(fkey); skippedCount.incrementAndGet(); release.run(); }
+        };
+        Runnable enqueue = () -> {
+            if (limiter != null) limiter.submit(startIo);
+            else startIo.run();
+        };
+        if (prev == null || prev.isDone()) enqueue.run();
+        else prev.whenComplete((v, err) -> enqueue.run());
     }
 
     @Override public CompletableFuture<StructureSnapshot> exportSnapshot(World world, StructureScope scope) {
@@ -207,12 +289,12 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         List<ChunkCoord> chunks = scope.chunks();
         if (chunks.isEmpty()) return CompletableFuture.completedFuture(new StructureSnapshot(world.getName(), Map.of()));
         List<CompletableFuture<Void>> fs = new ArrayList<>(chunks.size());
-        for (ChunkCoord cc : chunks) {
-            CompletableFuture<Void> f = new CompletableFuture<>();
-            fs.add(f);
-            try {
-                Object level = h.mhWorldHandle.invoke(world);
-                Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level));
+        try {
+            Object level = h.mhWorldHandle.invoke(world);
+            Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level));
+            for (ChunkCoord cc : chunks) {
+                CompletableFuture<Void> f = new CompletableFuture<>();
+                fs.add(f);
                 if (h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z()) != null) {
                     Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
                         try {
@@ -226,8 +308,8 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                         } catch (Throwable t) { f.complete(null); }
                     });
                 } else exportColdSingle(level, cc, out, f);
-            } catch (Throwable t) { f.complete(null); }
-        }
+            }
+        } catch (Throwable t) { return CompletableFuture.failedFuture(t); }
         return CompletableFuture.allOf(fs.toArray(new CompletableFuture[0])).thenApply(v -> new StructureSnapshot(world.getName(), out));
     }
 
@@ -237,13 +319,13 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         Map<ChunkCoord, byte[]> entries = snapshot.entries();
         AtomicInteger hot = new AtomicInteger(), cold = new AtomicInteger(), skipped = new AtomicInteger();
         List<CompletableFuture<Void>> fs = new ArrayList<>(entries.size());
-        for (Map.Entry<ChunkCoord, byte[]> e : entries.entrySet()) {
-            ChunkCoord cc = e.getKey(); byte[] data = e.getValue();
-            CompletableFuture<Void> f = new CompletableFuture<>();
-            fs.add(f);
-            try {
-                Object level = h.mhWorldHandle.invoke(world);
-                Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level));
+        try {
+            Object level = h.mhWorldHandle.invoke(world);
+            Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level));
+            for (Map.Entry<ChunkCoord, byte[]> e : entries.entrySet()) {
+                ChunkCoord cc = e.getKey(); byte[] data = e.getValue();
+                CompletableFuture<Void> f = new CompletableFuture<>();
+                fs.add(f);
                 if (h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z()) != null) {
                     Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
                         try {
@@ -254,8 +336,8 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                         } catch (Throwable t) { skipped.incrementAndGet(); f.complete(null); }
                     });
                 } else importColdSingle(level, cc, data, cold, skipped, f);
-            } catch (Throwable t) { skipped.incrementAndGet(); f.complete(null); }
-        }
+            }
+        } catch (Throwable t) { return CompletableFuture.failedFuture(t); }
         return CompletableFuture.allOf(fs.toArray(new CompletableFuture[0]))
                 .thenApply(v -> new OperationReport(entries.size(), hot.get(), cold.get(), 0, skipped.get(), (System.nanoTime() - t0) / 1_000_000L));
     }
@@ -266,55 +348,86 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         if (targets.isEmpty()) return CompletableFuture.completedFuture(out);
         AtomicInteger rem = new AtomicInteger(targets.size());
         CompletableFuture<Map<ChunkCoord, Set<NamespacedKey>>> cf = new CompletableFuture<>();
+        Runnable tickDone = () -> { if (rem.decrementAndGet() == 0) cf.complete(out); };
+
         try {
             Object level = h.mhWorldHandle.invoke(world);
             Object holderMgr = h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level));
             Object scanner = h.mhChunkSourceScanner.invoke(h.mhLevelChunkSource.invoke(level));
+
+            Map<Long, List<ChunkCoord>> hotByBucket = new LinkedHashMap<>();
+            List<ChunkCoord> coldList = new ArrayList<>();
+
             for (ChunkCoord cc : targets) {
-                Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                if (holder != null) {
-                    Object ca = h.mhHolderCurrentChunk.invoke(holder);
-                    if (ca != null) {
-                        @SuppressWarnings("unchecked")
-                        Map<Object, Object> refs = (Map<Object, Object>) h.mhChunkRefsField.invoke(ca);
-                        Set<NamespacedKey> keys = new HashSet<>();
-                        for (Object nmsStruct : refs.keySet()) {
-                            NamespacedKey nk = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).getKey((Structure) h.mhNmsToBukkitStruct.invoke(nmsStruct));
-                            if (nk != null) keys.add(nk);
-                        }
-                        if (!keys.isEmpty()) out.put(cc, keys);
-                    }
-                    if (rem.decrementAndGet() == 0) cf.complete(out);
+                if (h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z()) != null) {
+                    long bucketKey = h.isFolia ? cc.packed() : ChunkCoord.pack(cc.x() >> 4, cc.z() >> 4);
+                    hotByBucket.computeIfAbsent(bucketKey, k -> new ArrayList<>()).add(cc);
                 } else {
-                    Object selector = h.ctorFieldSelector.newInstance(h.compoundTagType, "structures");
-                    Object arr = Array.newInstance(h.ctorFieldSelector.getDeclaringClass(), 1);
-                    Array.set(arr, 0, selector);
-                    Object collector = h.ctorCollectFields.newInstance(arr);
-                    @SuppressWarnings("unchecked")
-                    CompletableFuture<Void> sf = (CompletableFuture<Void>) h.mScanChunk.invoke(scanner, h.ctorChunkPos.newInstance(cc.x(), cc.z()), collector);
-                    sf.whenComplete((v, err) -> {
-                        try {
-                            Object res = h.mCollectFieldsResult.invoke(collector);
-                            if (h.clsCompoundTag.isInstance(res)) {
-                                Object st = h.mTagGet.invoke(res, "structures");
-                                if (h.clsCompoundTag.isInstance(st)) {
-                                    Object refs = h.mTagGet.invoke(st, "References");
-                                    if (h.clsCompoundTag.isInstance(refs)) {
-                                        @SuppressWarnings("unchecked")
-                                        Set<String> allKeys = (Set<String>) refs.getClass().getMethod("keySet").invoke(refs);
-                                        Set<NamespacedKey> parsed = new HashSet<>();
-                                        for (String s : allKeys) { NamespacedKey nk = NamespacedKey.fromString(s); if (nk != null) parsed.add(nk); }
-                                        if (!parsed.isEmpty()) out.put(cc, parsed);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                        finally { if (rem.decrementAndGet() == 0) cf.complete(out); }
-                    });
+                    coldList.add(cc);
                 }
+            }
+
+            // Thread-safe HOT scan on owning RegionScheduler thread
+            for (List<ChunkCoord> batch : hotByBucket.values()) {
+                ChunkCoord rep = batch.get(0);
+                Bukkit.getRegionScheduler().execute(plugin, world, rep.x(), rep.z(), () -> {
+                    for (ChunkCoord cc : batch) {
+                        try {
+                            Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
+                            Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
+                            if (ca != null) {
+                                @SuppressWarnings("unchecked")
+                                Map<Object, Object> refs = (Map<Object, Object>) h.mhChunkRefsField.invoke(ca);
+                                Set<NamespacedKey> keys = new HashSet<>();
+                                for (Object nmsStruct : refs.keySet()) {
+                                    NamespacedKey nk = h.resolveKey(nmsStruct);
+                                    if (nk != null) keys.add(nk);
+                                }
+                                if (!keys.isEmpty()) out.put(cc, keys);
+                                tickDone.run();
+                            } else {
+                                scanColdSingle(scanner, cc, out, tickDone);
+                            }
+                        } catch (Throwable ignored) { tickDone.run(); }
+                    }
+                });
+            }
+
+            for (ChunkCoord cc : coldList) {
+                scanColdSingle(scanner, cc, out, tickDone);
             }
         } catch (Throwable t) { cf.completeExceptionally(t); }
         return cf;
+    }
+
+    private void scanColdSingle(Object scanner, ChunkCoord cc, Map<ChunkCoord, Set<NamespacedKey>> out, Runnable tickDone) {
+        try {
+            Object selector = h.ctorFieldSelector.newInstance(h.compoundTagType, "structures");
+            Object arr = Array.newInstance(h.clsFieldSelector, 1);
+            Array.set(arr, 0, selector);
+            Object collector = h.ctorCollectFields.newInstance(arr);
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Void> sf = (CompletableFuture<Void>) h.mhScanChunk.invoke(scanner, h.mhNewChunkPos.invoke(cc.x(), cc.z()), collector);
+            sf.whenComplete((v, err) -> {
+                try {
+                    Object res = h.mhCollectFieldsResult.invoke(collector);
+                    if (h.clsCompoundTag.isInstance(res)) {
+                        Object st = h.mhTagGet.invoke(res, "structures");
+                        if (h.clsCompoundTag.isInstance(st)) {
+                            Object refs = h.mhTagGet.invoke(st, "References");
+                            if (h.clsCompoundTag.isInstance(refs)) {
+                                @SuppressWarnings("unchecked")
+                                Set<String> allKeys = (Set<String>) h.mhTagKeySet.invoke(refs);
+                                Set<NamespacedKey> parsed = new HashSet<>();
+                                for (String s : allKeys) { NamespacedKey nk = NamespacedKey.fromString(s); if (nk != null) parsed.add(nk); }
+                                if (!parsed.isEmpty()) out.put(cc, parsed);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                finally { tickDone.run(); }
+            });
+        } catch (Throwable ignored) { tickDone.run(); }
     }
 
     @Override public CompletableFuture<List<String>> queryNaturalSpawns(World world, int x, int y, int z, SpawnCategory category) {
@@ -326,27 +439,15 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                     Object level = h.mhWorldHandle.invoke(world);
                     Object gen = h.mhChunkSourceGen.invoke(h.mhLevelChunkSource.invoke(level));
                     Object sm = h.mhLevelStructMgr.invoke(level);
-                    Object bp = h.ctorBlockPos.newInstance(x, y, z);
-                    String mcCat = switch (category) {
-                        case MONSTER -> "MONSTER"; case ANIMAL -> "CREATURE"; case AMBIENT -> "AMBIENT";
-                        case AXOLOTL -> "AXOLOTLS"; case WATER_ANIMAL -> "WATER_CREATURE";
-                        case WATER_AMBIENT -> "WATER_AMBIENT"; case WATER_UNDERGROUND_CREATURE -> "UNDERGROUND_WATER_CREATURE";
-                        default -> "MISC";
-                    };
-                    @SuppressWarnings({"unchecked", "rawtypes"})
-                    Object mobCat = Enum.valueOf((Class<Enum>) h.clsMobCategory, mcCat);
+                    Object bp = h.mhNewBlockPos.invoke(x, y, z);
+                    Object mobCat = h.mobCategoryMap.get(category);
                     Object weighted = h.getMobsAtUsesLevel
-                            ? h.mGetMobsAt.invoke(gen, level, sm, mobCat, bp)
-                            : h.mGetMobsAt.invoke(gen, h.mLevelGetBiome.invoke(level, bp), sm, mobCat, bp);
-                    Collection<?> entries = (Collection<?>) weighted.getClass().getMethod("unwrap").invoke(weighted);
-                    List<String> mobs = new ArrayList<>();
+                            ? h.mhGetMobsAt.invoke(gen, level, sm, mobCat, bp)
+                            : h.mhGetMobsAt.invoke(gen, h.mhLevelGetBiome.invoke(level, bp), sm, mobCat, bp);
+                    Collection<?> entries = (Collection<?>) h.mhWeightedUnwrap.invoke(weighted);
+                    List<String> mobs = new ArrayList<>(entries.size());
                     for (Object item : entries) {
-                        Object sd = item;
-                        try { sd = item.getClass().getMethod("value").invoke(item); } catch (NoSuchMethodException ignored) {}
-                        Object et;
-                        try { et = sd.getClass().getMethod("type").invoke(sd); }
-                        catch (NoSuchMethodException e) { et = sd.getClass().getField("type").get(sd); }
-                        mobs.add(et.toString());
+                        mobs.add(h.extractEntityType(item).toString());
                     }
                     cf.complete(mobs);
                 } catch (Throwable t) { cf.completeExceptionally(t); }
@@ -359,10 +460,10 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         BiConsumer<Object, Throwable> cb = (root, err) -> {
             try {
                 if (err == null && root != null) {
-                    Object st = h.mTagGet.invoke(root, "structures");
+                    Object st = h.mhTagGet.invoke(root, "structures");
                     if (h.clsCompoundTag.isInstance(st)) {
                         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                        h.mNbtWriteCompressed.invoke(null, st, baos);
+                        h.mhNbtWriteCompressed.invoke(st, baos);
                         out.put(cc, baos.toByteArray());
                     }
                 }
@@ -375,8 +476,8 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         BiConsumer<Object, Throwable> cb = (root, err) -> {
             try {
                 if (err != null || root == null) { skipped.incrementAndGet(); return; }
-                Object st = h.mNbtReadCompressed.invoke(null, new ByteArrayInputStream(data), h.mNbtUnlimited.invoke(null));
-                h.mTagPut.invoke(root, "structures", st);
+                Object st = h.mhNbtReadCompressed.invoke(new ByteArrayInputStream(data), h.mhNbtUnlimited.invoke());
+                h.mhTagPut.invoke(root, "structures", st);
                 h.mhScheduleSave.invoke(level, cc.x(), cc.z(), root, h.regionTypeChunkData);
                 invalidateStructureCheckCache(level, cc.packed());
                 cold.incrementAndGet();
@@ -387,99 +488,119 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
 
     @SuppressWarnings("unchecked")
     private byte[] serializeHot(Object serverLevel, Object chunkAccess, int cx, int cz) throws Throwable {
-        Object ctx = h.mCtxFromLevel.invoke(null, serverLevel), pos = h.ctorChunkPos.newInstance(cx, cz);
-        Object root = h.ctorCompoundTag.newInstance(), stTag = h.ctorCompoundTag.newInstance(), rfTag = h.ctorCompoundTag.newInstance();
+        Object ctx = h.mhCtxFromLevel.invoke(serverLevel), pos = h.mhNewChunkPos.invoke(cx, cz);
+        Object root = h.mhNewCompoundTag.invoke(), stTag = h.mhNewCompoundTag.invoke(), rfTag = h.mhNewCompoundTag.invoke();
         for (Map.Entry<Object, Object> e : ((Map<Object, Object>) h.mhChunkStartsField.invoke(chunkAccess)).entrySet()) {
-            NamespacedKey nk = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).getKey((Structure) h.mhNmsToBukkitStruct.invoke(e.getKey()));
-            if (nk != null) h.mTagPut.invoke(stTag, nk.toString(), h.mStartCreateTag.invoke(e.getValue(), ctx, pos));
+            NamespacedKey nk = h.resolveKey(e.getKey());
+            if (nk != null) h.mhTagPut.invoke(stTag, nk.toString(), h.mhStartCreateTag.invoke(e.getValue(), ctx, pos));
         }
         for (Map.Entry<Object, Object> e : ((Map<Object, Object>) h.mhChunkRefsField.invoke(chunkAccess)).entrySet()) {
-            NamespacedKey nk = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).getKey((Structure) h.mhNmsToBukkitStruct.invoke(e.getKey()));
+            NamespacedKey nk = h.resolveKey(e.getKey());
             if (nk == null) continue;
-            Collection<Long> set = (Collection<Long>) e.getValue();
-            long[] arr = new long[set.size()]; int i = 0; for (Long v : set) arr[i++] = v;
-            h.mTagPutLongArray.invoke(rfTag, nk.toString(), arr);
+            long[] arr = (long[]) h.mhLongSetToArray.invoke(e.getValue());
+            h.mhTagPutLongArray.invoke(rfTag, nk.toString(), arr);
         }
-        h.mTagPut.invoke(root, "starts", stTag); h.mTagPut.invoke(root, "References", rfTag);
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(); h.mNbtWriteCompressed.invoke(null, root, baos); return baos.toByteArray();
+        h.mhTagPut.invoke(root, "starts", stTag);
+        h.mhTagPut.invoke(root, "References", rfTag);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        h.mhNbtWriteCompressed.invoke(root, baos);
+        return baos.toByteArray();
     }
 
     @SuppressWarnings("unchecked")
     private void deserializeHot(Object serverLevel, Object chunkAccess, int cx, int cz, byte[] data) throws Throwable {
-        Object root = h.mNbtReadCompressed.invoke(null, new ByteArrayInputStream(data), h.mNbtUnlimited.invoke(null));
-        Object ctx = h.mCtxFromLevel.invoke(null, serverLevel); long seed = (long) h.mhLevelSeed.invoke(serverLevel);
-        Map<Object, Object> starts = (Map<Object, Object>) h.mhChunkStartsField.invoke(chunkAccess);
-        Map<Object, Object> refs = (Map<Object, Object>) h.mhChunkRefsField.invoke(chunkAccess);
-        starts.clear(); refs.clear();
-        Object stTag = h.mTagGet.invoke(root, "starts");
+        Object root = h.mhNbtReadCompressed.invoke(new ByteArrayInputStream(data), h.mhNbtUnlimited.invoke());
+        Object ctx = h.mhCtxFromLevel.invoke(serverLevel);
+        long seed = (long) h.mhLevelSeed.invoke(serverLevel);
+
+        // Stage into temporary maps first so an exception never wipes existing chunk structures
+        Map<Object, Object> newStarts = new HashMap<>();
+        Map<Object, Object> newRefs = new HashMap<>();
+
+        Object stTag = h.mhTagGet.invoke(root, "starts");
         if (h.clsCompoundTag.isInstance(stTag)) {
-            for (String k : (Set<String>) stTag.getClass().getMethod("keySet").invoke(stTag)) {
+            for (String k : (Set<String>) h.mhTagKeySet.invoke(stTag)) {
                 NamespacedKey nk = NamespacedKey.fromString(k);
-                Structure b = nk != null ? RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).get(nk) : null;
-                Object v = h.mTagGet.invoke(stTag, k);
-                if (b != null && h.clsCompoundTag.isInstance(v)) { Object st = h.mStartLoadStatic.invoke(null, ctx, v, seed); if (st != null) starts.put(h.mhBukkitToNmsStruct.invoke(b), st); }
-            }
-        }
-        Object rfTag = h.mTagGet.invoke(root, "References");
-        if (h.clsCompoundTag.isInstance(rfTag)) {
-            for (String k : (Set<String>) rfTag.getClass().getMethod("keySet").invoke(rfTag)) {
-                NamespacedKey nk = NamespacedKey.fromString(k);
-                Structure b = nk != null ? RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).get(nk) : null;
-                Object v = h.mTagGet.invoke(rfTag, k);
-                if (b != null && v != null) {
-                    long[] arr = (long[]) v.getClass().getMethod("getAsLongArray").invoke(v);
-                    Object ls = h.ctorLongOpenHashSet.newInstance(); Method mAdd = ls.getClass().getMethod("add", long.class);
-                    for (long val : arr) mAdd.invoke(ls, val);
-                    refs.put(h.mhBukkitToNmsStruct.invoke(b), ls);
+                Object nms = h.resolveNms(nk);
+                Object v = h.mhTagGet.invoke(stTag, k);
+                if (nms != null && h.clsCompoundTag.isInstance(v)) {
+                    Object st = h.mhStartLoadStatic.invoke(ctx, v, seed);
+                    if (st != null) newStarts.put(nms, st);
                 }
             }
         }
+        Object rfTag = h.mhTagGet.invoke(root, "References");
+        if (h.clsCompoundTag.isInstance(rfTag)) {
+            for (String k : (Set<String>) h.mhTagKeySet.invoke(rfTag)) {
+                NamespacedKey nk = NamespacedKey.fromString(k);
+                Object nms = h.resolveNms(nk);
+                Object v = h.mhTagGet.invoke(rfTag, k);
+                if (nms != null && h.clsLongArrayTag.isInstance(v)) {
+                    long[] arr = (long[]) h.mhLongArrayTagGet.invoke(v);
+                    Object ls = h.mhNewLongOpenHashSetExact.invokeExact();
+                    for (long val : arr) { boolean _ig = (boolean) h.mhLongSetAddExact.invokeExact(ls, val); }
+                    newRefs.put(nms, ls);
+                }
+            }
+        }
+
+        Map<Object, Object> starts = (Map<Object, Object>) h.mhChunkStartsField.invoke(chunkAccess);
+        Map<Object, Object> refs = (Map<Object, Object>) h.mhChunkRefsField.invoke(chunkAccess);
+        starts.clear(); starts.putAll(newStarts);
+        refs.clear(); refs.putAll(newRefs);
+
         Object sc = h.fStructureCheck.get(h.mhLevelStructMgr.invoke(serverLevel));
-        h.mStructureCheckOnLoad.invoke(sc, h.ctorChunkPos.newInstance(cx, cz), starts);
+        h.mhStructureCheckOnLoad.invoke(sc, h.mhNewChunkPos.invoke(cx, cz), starts);
         h.mhChunkMarkUnsaved.invoke(chunkAccess);
     }
 
     @SuppressWarnings("unchecked")
-    private void applyHotOp(Object serverLevel, Object chunkAccess, int cx, int cz, StructureScope scope, MutationOp op) throws Throwable {
+    private void applyHotOp(Object serverLevel, Object chunkAccess, int cx, int cz, StructureScope scope, ChunkCoord origin, MutationOp op) throws Throwable {
         Map<Object, Object> starts = (Map<Object, Object>) h.mhChunkStartsField.invoke(chunkAccess);
         Map<Object, Object> refs = (Map<Object, Object>) h.mhChunkRefsField.invoke(chunkAccess);
         StructureBox box = scope.boundingBox();
         switch (op) {
             case MutationOp.ResetVanilla rv -> {
                 starts.clear(); refs.clear();
-                Object cs = h.mhLevelChunkSource.invoke(serverLevel), ctx = h.mCtxFromLevel.invoke(null, serverLevel);
-                h.mCreateStructures.invoke(h.mhChunkSourceGen.invoke(cs), h.mhLevelRegistryAccess.invoke(serverLevel), h.mhChunkSourceGenState.invoke(cs), h.mhLevelStructMgr.invoke(serverLevel), chunkAccess, h.mCtxTplMgr.invoke(ctx), h.mhLevelDimension.invoke(serverLevel));
+                Object cs = h.mhLevelChunkSource.invoke(serverLevel), ctx = h.mhCtxFromLevel.invoke(serverLevel);
+                h.mhCreateStructures.invoke(h.mhChunkSourceGen.invoke(cs), h.mhLevelRegistryAccess.invoke(serverLevel), h.mhChunkSourceGenState.invoke(cs), h.mhLevelStructMgr.invoke(serverLevel), chunkAccess, h.mhCtxTplMgr.invoke(ctx), h.mhLevelDimension.invoke(serverLevel));
             }
-            case MutationOp.Inject inj -> putInPlace(starts, refs, resolveNms(inj.structureKey()), box, cx, cz);
+            case MutationOp.Inject inj -> putInPlace(starts, refs, h.resolveNms(inj.structureKey()), box, origin, cx, cz);
             case MutationOp.Replace rep -> {
-                if (rep.fromKey() != null) { Object o = resolveNms(rep.fromKey()); if (o != null) { starts.remove(o); refs.remove(o); } }
+                if (rep.fromKey() != null) { Object o = h.resolveNms(rep.fromKey()); if (o != null) { starts.remove(o); refs.remove(o); } }
                 else { starts.clear(); refs.clear(); }
-                putInPlace(starts, refs, resolveNms(rep.toKey()), box, cx, cz);
+                putInPlace(starts, refs, h.resolveNms(rep.toKey()), box, origin, cx, cz);
             }
             case MutationOp.Remove rem -> {
-                if (rem.structureKeyOrNull() != null) { Object o = resolveNms(rem.structureKeyOrNull()); if (o != null) { starts.remove(o); refs.remove(o); } }
+                if (rem.structureKeyOrNull() != null) { Object o = h.resolveNms(rem.structureKeyOrNull()); if (o != null) { starts.remove(o); refs.remove(o); } }
                 else { starts.clear(); refs.clear(); }
             }
         }
         Object sc = h.fStructureCheck.get(h.mhLevelStructMgr.invoke(serverLevel));
-        h.mStructureCheckOnLoad.invoke(sc, h.ctorChunkPos.newInstance(cx, cz), starts);
+        h.mhStructureCheckOnLoad.invoke(sc, h.mhNewChunkPos.invoke(cx, cz), starts);
         h.mhChunkMarkUnsaved.invoke(chunkAccess);
     }
 
-    private boolean applyColdOp(Object rootTag, int cx, int cz, long originKey, StructureBox box, MutationOp op) throws Exception {
+    private boolean applyColdOp(Object rootTag, int cx, int cz, ChunkCoord origin, long originKey, StructureBox box, MutationOp op) throws Throwable {
         Object structures = getOrCreateCompound(rootTag, "structures");
         Object starts = getOrCreateCompound(structures, "starts");
         Object refs = getOrCreateCompound(structures, "References");
         switch (op) {
-            case MutationOp.Inject inj -> { putRawNbt(starts, refs, inj.structureKey().toString(), box, cx, cz, originKey); return true; }
+            case MutationOp.Inject inj -> {
+                if (h.resolveNms(inj.structureKey()) == null) return false;
+                putRawNbt(starts, refs, inj.structureKey().toString(), box, origin, cx, cz, originKey);
+                return true;
+            }
             case MutationOp.Replace rep -> {
-                if (rep.fromKey() != null) { h.mTagRemove.invoke(starts, rep.fromKey().toString()); h.mTagRemove.invoke(refs, rep.fromKey().toString()); }
-                else { starts = h.ctorCompoundTag.newInstance(); refs = h.ctorCompoundTag.newInstance(); h.mTagPut.invoke(structures, "starts", starts); h.mTagPut.invoke(structures, "References", refs); }
-                putRawNbt(starts, refs, rep.toKey().toString(), box, cx, cz, originKey); return true;
+                if (h.resolveNms(rep.toKey()) == null) return false;
+                if (rep.fromKey() != null) { h.mhTagRemove.invoke(starts, rep.fromKey().toString()); h.mhTagRemove.invoke(refs, rep.fromKey().toString()); }
+                else { starts = h.mhNewCompoundTag.invoke(); refs = h.mhNewCompoundTag.invoke(); h.mhTagPut.invoke(structures, "starts", starts); h.mhTagPut.invoke(structures, "References", refs); }
+                putRawNbt(starts, refs, rep.toKey().toString(), box, origin, cx, cz, originKey);
+                return true;
             }
             case MutationOp.Remove rem -> {
-                if (rem.structureKeyOrNull() != null) { h.mTagRemove.invoke(starts, rem.structureKeyOrNull().toString()); h.mTagRemove.invoke(refs, rem.structureKeyOrNull().toString()); }
-                else { h.mTagPut.invoke(structures, "starts", h.ctorCompoundTag.newInstance()); h.mTagPut.invoke(structures, "References", h.ctorCompoundTag.newInstance()); }
+                if (rem.structureKeyOrNull() != null) { h.mhTagRemove.invoke(starts, rem.structureKeyOrNull().toString()); h.mhTagRemove.invoke(refs, rem.structureKeyOrNull().toString()); }
+                else { h.mhTagPut.invoke(structures, "starts", h.mhNewCompoundTag.invoke()); h.mhTagPut.invoke(structures, "References", h.mhNewCompoundTag.invoke()); }
                 return true;
             }
             default -> { return false; }
@@ -493,61 +614,71 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
             try {
                 Object level = h.mhWorldHandle.invoke(event.getWorld());
                 Object holder = h.mhGetChunkHolder.invoke(h.mhGetHolderMgr.invoke(h.mhGetScheduler.invoke(level)), c.getX(), c.getZ());
-                if (holder != null) { Object ca = h.mhHolderCurrentChunk.invoke(holder); if (ca != null) applyHotOp(level, ca, c.getX(), c.getZ(), pending.scope(), pending.op()); }
+                if (holder != null) { Object ca = h.mhHolderCurrentChunk.invoke(holder); if (ca != null) applyHotOp(level, ca, c.getX(), c.getZ(), pending.scope(), pending.origin(), pending.op()); }
             } catch (Throwable ignored) {}
         }
     }
 
-    private void putInPlace(Map<Object, Object> starts, Map<Object, Object> refs, Object nms, StructureBox box, int cx, int cz) throws Exception {
+    private void putInPlace(Map<Object, Object> starts, Map<Object, Object> refs, Object nms, StructureBox box, ChunkCoord origin, int cx, int cz) throws Throwable {
         if (nms == null) return;
-        int ox = box.minChunkX(), oz = box.minChunkZ(); long ok = ChunkCoord.pack(ox, oz);
+        int ox = origin.x(), oz = origin.z();
+        long ok = origin.packed();
         if (cx == ox && cz == oz) starts.put(nms, buildSyntheticStart(nms, ox, oz, box));
-        Object ls = refs.get(nms); if (ls == null) { ls = h.ctorLongOpenHashSet.newInstance(); refs.put(nms, ls); }
-        ls.getClass().getMethod("add", long.class).invoke(ls, ok);
+        Object ls = refs.get(nms);
+        if (ls == null) { ls = h.mhNewLongOpenHashSetExact.invokeExact(); refs.put(nms, ls); }
+        boolean _ig = (boolean) h.mhLongSetAddExact.invokeExact(ls, ok);
     }
 
     @SuppressWarnings("unchecked")
-    private void putRawNbt(Object starts, Object refs, String keyStr, StructureBox b, int cx, int cz, long ok) throws Exception {
-        if (cx == b.minChunkX() && cz == b.minChunkZ()) {
-            Object piece = h.ctorCompoundTag.newInstance();
-            h.mTagPutString.invoke(piece, "id", "minecraft:tesh"); h.mTagPutInt.invoke(piece, "GD", 0);
-            h.mTagPutIntArray.invoke(piece, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
-            h.mTagPutInt.invoke(piece, "O", 0); h.mTagPutInt.invoke(piece, "Width", Math.max(1, b.maxX() - b.minX() + 1));
-            h.mTagPutInt.invoke(piece, "Height", Math.max(1, b.maxY() - b.minY() + 1)); h.mTagPutInt.invoke(piece, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
-            h.mTagPutInt.invoke(piece, "HPos", b.minY()); h.mTagPutBoolean.invoke(piece, "Witch", true); h.mTagPutBoolean.invoke(piece, "Cat", true);
-            List<Object> children = (List<Object>) h.ctorListTag.newInstance(); children.add(piece);
-            Object st = h.ctorCompoundTag.newInstance(); h.mTagPutString.invoke(st, "id", keyStr); h.mTagPutInt.invoke(st, "ChunkX", b.minChunkX());
-            h.mTagPutInt.invoke(st, "ChunkZ", b.minChunkZ()); h.mTagPutInt.invoke(st, "references", 0); h.mTagPut.invoke(st, "Children", children);
-            h.mTagPut.invoke(starts, keyStr, st);
+    private void putRawNbt(Object starts, Object refs, String keyStr, StructureBox b, ChunkCoord origin, int cx, int cz, long ok) throws Throwable {
+        if (cx == origin.x() && cz == origin.z()) {
+            Object piece = h.mhNewCompoundTag.invoke();
+            h.mhTagPutString.invoke(piece, "id", "minecraft:tesh"); h.mhTagPutInt.invoke(piece, "GD", 0);
+            h.mhTagPutIntArray.invoke(piece, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
+            h.mhTagPutInt.invoke(piece, "O", 0); h.mhTagPutInt.invoke(piece, "Width", Math.max(1, b.maxX() - b.minX() + 1));
+            h.mhTagPutInt.invoke(piece, "Height", Math.max(1, b.maxY() - b.minY() + 1)); h.mhTagPutInt.invoke(piece, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
+            h.mhTagPutInt.invoke(piece, "HPos", b.minY()); h.mhTagPutBoolean.invoke(piece, "Witch", true); h.mhTagPutBoolean.invoke(piece, "Cat", true);
+            List<Object> children = (List<Object>) h.mhNewListTag.invoke(); children.add(piece);
+            Object st = h.mhNewCompoundTag.invoke(); h.mhTagPutString.invoke(st, "id", keyStr); h.mhTagPutInt.invoke(st, "ChunkX", origin.x());
+            h.mhTagPutInt.invoke(st, "ChunkZ", origin.z()); h.mhTagPutInt.invoke(st, "references", 0); h.mhTagPut.invoke(st, "Children", children);
+            h.mhTagPut.invoke(starts, keyStr, st);
         }
-        h.mTagPutLongArray.invoke(refs, keyStr, new long[]{ok});
+        // Append originKey to existing references array instead of overwriting
+        Object existing = h.mhTagGet.invoke(refs, keyStr);
+        if (h.clsLongArrayTag.isInstance(existing)) {
+            long[] oldArr = (long[]) h.mhLongArrayTagGet.invoke(existing);
+            boolean found = false;
+            for (long v : oldArr) { if (v == ok) { found = true; break; } }
+            if (!found) {
+                long[] merged = Arrays.copyOf(oldArr, oldArr.length + 1);
+                merged[oldArr.length] = ok;
+                h.mhTagPutLongArray.invoke(refs, keyStr, merged);
+            }
+        } else {
+            h.mhTagPutLongArray.invoke(refs, keyStr, new long[]{ok});
+        }
     }
 
-    private Object resolveNms(NamespacedKey key) throws Throwable {
-        Structure b = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE).get(key);
-        return b != null ? h.mhBukkitToNmsStruct.invoke(b) : null;
-    }
-
-    private Object buildSyntheticStart(Object nms, int ox, int oz, StructureBox b) throws Exception {
-        Object tag = h.ctorCompoundTag.newInstance();
-        h.mTagPutInt.invoke(tag, "GD", 0); h.mTagPutIntArray.invoke(tag, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
-        h.mTagPutInt.invoke(tag, "O", 0); h.mTagPutInt.invoke(tag, "Width", Math.max(1, b.maxX() - b.minX() + 1));
-        h.mTagPutInt.invoke(tag, "Height", Math.max(1, b.maxY() - b.minY() + 1)); h.mTagPutInt.invoke(tag, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
-        h.mTagPutInt.invoke(tag, "HPos", b.minY()); h.mTagPutBoolean.invoke(tag, "Witch", true); h.mTagPutBoolean.invoke(tag, "Cat", true);
-        return h.ctorStructureStart.newInstance(nms, h.ctorChunkPos.newInstance(ox, oz), 0, h.ctorPiecesContainer.newInstance(List.of(h.ctorSwampHutPiece.newInstance(tag))));
+    private Object buildSyntheticStart(Object nms, int ox, int oz, StructureBox b) throws Throwable {
+        Object tag = h.mhNewCompoundTag.invoke();
+        h.mhTagPutInt.invoke(tag, "GD", 0); h.mhTagPutIntArray.invoke(tag, "BB", new int[]{b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()});
+        h.mhTagPutInt.invoke(tag, "O", 0); h.mhTagPutInt.invoke(tag, "Width", Math.max(1, b.maxX() - b.minX() + 1));
+        h.mhTagPutInt.invoke(tag, "Height", Math.max(1, b.maxY() - b.minY() + 1)); h.mhTagPutInt.invoke(tag, "Depth", Math.max(1, b.maxZ() - b.minZ() + 1));
+        h.mhTagPutInt.invoke(tag, "HPos", b.minY()); h.mhTagPutBoolean.invoke(tag, "Witch", true); h.mhTagPutBoolean.invoke(tag, "Cat", true);
+        return h.mhNewStructureStart.invoke(nms, h.mhNewChunkPos.invoke(ox, oz), 0, h.mhNewPiecesContainer.invoke(List.of(h.mhNewSwampHutPiece.invoke(tag))));
     }
 
     private void invalidateStructureCheckCache(Object serverLevel, long chunkKey) {
         try {
             Object sc = h.fStructureCheck.get(h.mhLevelStructMgr.invoke(serverLevel));
-            h.mSyncMapCompute.invoke(h.fLoadedChunksSafe.get(sc), chunkKey, (BiFunction<Long, Object, Object>) (k, v) -> null);
-            if (h.fChunksWithoutStarts != null) { Object ns = h.fChunksWithoutStarts.get(sc); if (ns != null) synchronized (ns) { ns.getClass().getMethod("remove", long.class).invoke(ns, chunkKey); } }
+            h.mhSyncMapCompute.invoke(h.fLoadedChunksSafe.get(sc), chunkKey, (BiFunction<Long, Object, Object>) (k, v) -> null);
+            if (h.fChunksWithoutStarts != null) { Object ns = h.fChunksWithoutStarts.get(sc); if (ns != null) synchronized (ns) { h.mhLongSetRemove.invoke(ns, chunkKey); } }
         } catch (Throwable ignored) {}
     }
 
-    private Object getOrCreateCompound(Object parent, String key) throws Exception {
-        Object existing = h.mTagGet.invoke(parent, key);
+    private Object getOrCreateCompound(Object parent, String key) throws Throwable {
+        Object existing = h.mhTagGet.invoke(parent, key);
         if (h.clsCompoundTag.isInstance(existing)) return existing;
-        Object created = h.ctorCompoundTag.newInstance(); h.mTagPut.invoke(parent, key, created); return created;
+        Object created = h.mhNewCompoundTag.invoke(); h.mhTagPut.invoke(parent, key, created); return created;
     }
 }

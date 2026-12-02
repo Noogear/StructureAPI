@@ -3,13 +3,13 @@
 **v1.0.0** · **[English](README.md)**
 
 Paper / Folia (1.21.4 – 26.3) 的区块结构操作库，支持直接修改内存和磁盘中的结构数据并触发原版生物刷新。
-不依赖 WorldEdit / FAWE，编译目标 Java 21。
+不依赖 WorldEdit / FAWE，编译目标 Java 21（兼容 Java 25 运行时）。
 
 ## 模块
 
 - `structure-api`：公共接口，只依赖 `paper-api`，不含 NMS / ASM。
 - `structure-moonrise`：基于 Moonrise 与运行时 ASM 的 Paper / Folia 实现，外部只需要接触 `MoonriseStructureEngine`。
-- `structure-plugin`：独立插件包装，启用后自动注册 `StructureAPI.Provider`。
+- `structure-plugin`：独立插件包装（`./gradlew build` 会自动合入 `structure-api` 与 `structure-moonrise` 生成独立 JAR），启用后自动注册 `StructureAPI.Provider`。
 - `tools/mca_structure_tool.py`：关服离线批处理 `.mca` 用的 Python 脚本。
 
 ## 引入与构建
@@ -75,14 +75,15 @@ try (OverlayHandle h = StructureAPI.of(chunk).overlay().inject(swampHut)) {
 异步读写 NBT，不触发区块加载。
 
 ```java
-StructureHandle handle = StructureAPI.of(chunk1, chunk2)
+StructureAPI.of(chunk1, chunk2)
     .edit()
     .hybrid() // 默认；也可选 .memoryOnly() 或 .diskOnly()
     .replace(outpost, swampHut)
     .apply()
-    .join();
-
-OperationReport report = handle.report();
+    .thenAccept(handle -> {
+        OperationReport report = handle.report();
+        plugin.getLogger().info("Done: " + report);
+    });
 ```
 
 可用编辑动作：`inject(key)`、`replace(from, to)`、`remove(key)`、`clear()`。
@@ -93,13 +94,12 @@ OperationReport report = handle.report();
 （文件、SQL、Redis、PDC 等均可）：
 
 ```java
-// 导出 / 还原结构快照
-StructureSnapshot snapshot = target.snapshot().join();
-byte[] snapBytes = snapshot.toBytes(); // 或 snapshot.toBase64()
-
-// ... 执行覆盖修改 ...
-
-target.restore(StructureSnapshot.fromBytes(snapBytes)).join();
+// 导出 / 还原结构快照（在异步线程或回调中使用）
+target.snapshot().thenAccept(snapshot -> {
+    byte[] snapBytes = snapshot.toBytes(); // 或 snapshot.toBase64()
+    // ... 存盘后随时还原 ...
+    target.restore(StructureSnapshot.fromBytes(snapBytes));
+});
 ```
 
 `StructureHandle` 同样支持序列化，重启后反序列化即可继续对同一批目标执行操作：
@@ -109,7 +109,7 @@ byte[] handleBytes = handle.toBytes(); // 或 handle.toBase64()
 
 // 重启后
 StructureHandle restored = StructureAPI.handleFromBytes(handleBytes);
-restored.reset().join();
+restored.reset();
 StructureTarget targetAgain = restored.target();
 ```
 
@@ -118,19 +118,19 @@ StructureTarget targetAgain = restored.target();
 清空自定义结构并按当前世界种子重新运行 `ChunkGenerator#createStructures`：
 
 ```java
-StructureAPI.of(world).reset().join();
-StructureAPI.of(world, box).reset().join();
-StructureAPI.of(chunk1, chunk2).reset().join();
+StructureAPI.of(world).reset();
+StructureAPI.of(world, box).reset();
+StructureAPI.of(chunk1, chunk2).reset();
 ```
 
 ### 6. 扫描结构与检查刷怪表
 
 ```java
-// 扫描目标内已有结构（冷区块走 ChunkScanAccess 流式读取，跳过方块和光照段）
-Map<ChunkCoord, Set<NamespacedKey>> structures = target.scan().join();
+// 扫描目标内已有结构（热区块自动切到 RegionScheduler，冷区块走流式 ChunkScanAccess）
+target.scan().thenAccept(structures -> { /* Map<ChunkCoord, Set<NamespacedKey>> */ });
 
 // 查询原版 NaturalSpawner 在指定位置的实际生物刷新列表
-List<String> mobs = StructureAPI.spawnsAt(location, SpawnCategory.MONSTER).join();
+StructureAPI.spawnsAt(location, SpawnCategory.MONSTER).thenAccept(mobs -> { /* List<String> */ });
 ```
 
 ### 7. 自定义组装
@@ -143,12 +143,119 @@ StructureAPI api = MoonriseStructureEngine.builder(plugin, 128)
     .build();
 ```
 
-## 注意事项
+---
 
-- **海底神殿 (`minecraft:monument`)**：原版在从磁盘重载 `OceanMonumentStructure` 时会重算结构片，
-  高度会被固定在 `Y = 39..61`，覆盖区域尽量落在这个区间内。
-- **下界要塞 (`minecraft:fortress`)**：原版刷怪逻辑在大包围盒（非子片）判定时额外要求生成点下方为下界砖。
-- **离线批处理**：停服状态下可直接用脚本改 `.mca`（26.1+ 路径在 `world/dimensions/minecraft/overworld/region`）：
+## 线程安全代码速查（Paper & Folia）
+
+### 1. 不要在主线程 / `RegionScheduler` 线程上调用 `.join()`
+
+```java
+// ❌ 错误：在命令、事件监听或 RegionScheduler 回调中直接 .join() 会死锁！
+@EventHandler
+public void onInteract(PlayerInteractEvent event) {
+    StructureAPI.of(event.getChunk()).edit().inject(swampHut).apply().join(); // DEADLOCK!
+}
+
+// ✅ 正确方式 A：直接用异步回调（推荐，Paper & Folia 通用）
+@EventHandler
+public void onInteract(PlayerInteractEvent event) {
+    Player player = event.getPlayer();
+    StructureAPI.of(event.getChunk())
+        .edit()
+        .inject(swampHut)
+        .apply()
+        .thenAccept(handle ->
+            player.getScheduler().run(plugin, t ->
+                player.sendMessage("修改完成: " + handle.report().hotModified()), null)
+        );
+}
+
+// ✅ 正确方式 B：在异步线程里使用 .join()
+Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+    StructureHandle handle = StructureAPI.of(world, box).edit().inject(swampHut).apply().join();
+    Map<ChunkCoord, Set<NamespacedKey>> map = handle.target().scan().join();
+});
+```
+
+### 2. Overlay 可在任意线程并发调用，后注册规则覆盖先注册规则
+
+```java
+// ✅ 任意线程安全：多线程同时 inject / revoke 不会泄漏合成键，也不会触发 Folia TickThread 报错
+OverlayHandle h1 = StructureAPI.of(world, box).overlay().inject(swampHut);
+OverlayHandle h2 = StructureAPI.of(world, box).overlay().replace(swampHut, outpost);
+// 此时箱内刷怪表为 pillager（后注册的 h2 覆盖了 h1）
+
+h2.revoke(); // 撤销 h2 后自动恢复 h1（女巫）；重复 revoke() 幂等安全
+h1.revoke();
+```
+
+### 3. `MEMORY_ONLY` 必须先固定区块，否则建议直接用默认的 `HYBRID`
+
+```java
+// ❌ 错误：区块刚加载完未加票据，Folia / 26.3 可能在执行前将其卸载导致被 MEMORY_ONLY 跳过
+world.getChunkAtAsync(cx, cz, true).thenAccept(chunk ->
+    StructureAPI.of(world, List.of(new ChunkCoord(cx, cz), new ChunkCoord(cx + 1, cz - 1)))
+        .edit().memoryOnly().inject(swampHut).apply()
+);
+
+// ✅ 正确方式 A：直接用 .hybrid()（默认），无论区块热/冷都保证写入且冷写按区块自动串行防覆盖
+StructureAPI.of(world, coords).edit().hybrid().inject(swampHut).apply();
+
+// ✅ 正确方式 B：确实只需要 .memoryOnly() 时，先加插件票据固定区块
+Bukkit.getRegionScheduler().execute(plugin, world, cx, cz, () -> {
+    world.addPluginChunkTicket(cx, cz, plugin);
+    StructureAPI.of(world, cx, cz).edit().memoryOnly().inject(swampHut).apply()
+        .whenComplete((h, err) ->
+            Bukkit.getRegionScheduler().execute(plugin, world, cx, cz,
+                () -> world.removePluginChunkTicket(cx, cz, plugin)));
+});
+```
+
+### 4. 自定义 `BlockMutationBackend` 必须切回 `RegionScheduler` 改方块
+
+```java
+// ✅ 正确：applyBlocks 可能在 IO/异步线程被回调，写方块前必须切回对应区块的 RegionScheduler
+BlockMutationBackend safeBlocks = new BlockMutationBackend() {
+    @Override
+    public CompletableFuture<Void> applyBlocks(World world, StructureScope scope, NamespacedKey key) {
+        List<CompletableFuture<Void>> tasks = new ArrayList<>();
+        for (ChunkCoord cc : scope.chunks()) {
+            CompletableFuture<Void> f = new CompletableFuture<>();
+            tasks.add(f);
+            Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
+                try { /* 在此处安全修改该区块方块 */ f.complete(null); }
+                catch (Throwable t) { f.completeExceptionally(t); }
+            });
+        }
+        return CompletableFuture.allOf(tasks.toArray(new CompletableFuture[0]));
+    }
+
+    @Override
+    public CompletableFuture<Void> restoreBlocks(World world, StructureScope scope) {
+        return CompletableFuture.completedFuture(null);
+    }
+};
+```
+
+---
+
+## 不同结构刷怪与注意事项
+
+原版 Minecraft 并非所有结构都会修改自然刷怪表（`NaturalSpawner`）。以下是在 Paper / Folia（1.21.4 与 26.3）全量实测后的行为说明：
+
+| 结构 | 自然刷怪效果 | 注意事项 |
+|---|---|---|
+| **海底神殿** (`monument`) | 怪物变为守卫者；同时抑制发光鱿鱼与美西螈 | **永久写入限制**：区块卸载重载后原版会重算结构片并将高度锁定到 **`Y = 39..61`**；若要在高空（如 `Y = 100..120`）刷守卫者，必须使用 **Overlay** 模式 |
+| **下界要塞** (`fortress`) | 怪物变为烈焰人、僵尸猪灵、凋灵骷髅、骷髅、岩浆怪 | 本库构造的合成结构片覆盖整个 `StructureBox`，盒内任意位置均命中子结构片判定，**无需脚下铺设下界砖**；主世界与下界均生效 |
+| **女巫小屋** (`swamp_hut`) | 怪物变为女巫；动物变为猫 | 主世界、下界、末地跨维度注入均生效，包围盒精确到 1×1×1 |
+| **掠夺者前哨站** (`pillager_outpost`) | 怪物变为掠夺者 | 注入即生效，覆盖区域内常规怪物刷新表 |
+| **远古城市** (`ancient_city`) | 怪物表为空（完全屏蔽自然刷怪） | 适合快速划定无怪安全区 |
+| **试炼密室** (`trial_chambers`) | 怪物与动物表均为空（屏蔽自然刷怪） | 旋风人等试炼生物由试炼刷怪笼方块生成，不由自然刷怪表控制 |
+| **世界生成类结构**（林地府邸、猪灵堡垒、末地城、要塞、雪屋、村庄、废弃矿井、26.3 的 18 种 `abandoned_camp_*` 等） | 不改变自然刷怪表（回退当前群系刷怪） | 这类结构的特色生物（唤魔者、卫道士、猪灵蛮兵、潜影贝等）仅在世界生成阶段一次性生成；注入后 `scan()` 与 `/locate` 仍可正常识别 |
+
+### 离线批处理 `.mca`
+
+停服状态下可直接用脚本改 `.mca`（26.1+ 路径在 `world/dimensions/minecraft/overworld/region`，1.21.x 在 `world/region`）：
 
 ```bash
 python3 tools/mca_structure_tool.py inject \

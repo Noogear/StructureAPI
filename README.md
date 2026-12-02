@@ -4,14 +4,15 @@
 
 A chunk-structure manipulation library for Paper / Folia (1.21.4 – 26.3). It edits structure data in memory
 and on disk directly, and makes vanilla mob spawning work in the modified structures. No WorldEdit / FAWE
-dependency, compiled for Java 21.
+dependency, compiled for Java 21 (compatible with Java 25 runtimes).
 
 ## Modules
 
 - `structure-api` — public interfaces, depends only on `paper-api`, no NMS / ASM.
 - `structure-moonrise` — Paper / Folia implementation built on Moonrise plus runtime ASM; outside code only
   needs `MoonriseStructureEngine`.
-- `structure-plugin` — standalone plugin wrapper that registers `StructureAPI.Provider` on enable.
+- `structure-plugin` — standalone plugin wrapper (`./gradlew build` bundles `structure-api` and
+  `structure-moonrise` into a ready-to-drop JAR) that registers `StructureAPI.Provider` on enable.
 - `tools/mca_structure_tool.py` — offline Python script for batch editing `.mca` files while the server is down.
 
 ## Building and depending on it
@@ -77,14 +78,15 @@ Loaded chunks are mutated directly on their `RegionScheduler` thread; unloaded c
 through `MoonriseRegionFileIO` without ever being loaded.
 
 ```java
-StructureHandle handle = StructureAPI.of(chunk1, chunk2)
+StructureAPI.of(chunk1, chunk2)
     .edit()
     .hybrid() // default; also .memoryOnly() or .diskOnly()
     .replace(outpost, swampHut)
     .apply()
-    .join();
-
-OperationReport report = handle.report();
+    .thenAccept(handle -> {
+        OperationReport report = handle.report();
+        plugin.getLogger().info("Done: " + report);
+    });
 ```
 
 Available edits: `inject(key)`, `replace(from, to)`, `remove(key)`, `clear()`.
@@ -95,13 +97,12 @@ The library deliberately ships no storage backend. To roll back, or to keep stat
 bytes and store them yourself (file, SQL, Redis, PDC, …):
 
 ```java
-// export / restore a structure snapshot
-StructureSnapshot snapshot = target.snapshot().join();
-byte[] snapBytes = snapshot.toBytes(); // or snapshot.toBase64()
-
-// ... apply your changes ...
-
-target.restore(StructureSnapshot.fromBytes(snapBytes)).join();
+// export / restore a structure snapshot (use callback or async thread)
+target.snapshot().thenAccept(snapshot -> {
+    byte[] snapBytes = snapshot.toBytes(); // or snapshot.toBase64()
+    // ... persist and restore later ...
+    target.restore(StructureSnapshot.fromBytes(snapBytes));
+});
 ```
 
 A `StructureHandle` is serializable as well, so the same targets can be operated on again after a restart:
@@ -111,7 +112,7 @@ byte[] handleBytes = handle.toBytes(); // or handle.toBase64()
 
 // after restart
 StructureHandle restored = StructureAPI.handleFromBytes(handleBytes);
-restored.reset().join();
+restored.reset();
 StructureTarget targetAgain = restored.target();
 ```
 
@@ -120,19 +121,19 @@ StructureTarget targetAgain = restored.target();
 Clears custom structures and re-runs `ChunkGenerator#createStructures` with the current world seed:
 
 ```java
-StructureAPI.of(world).reset().join();
-StructureAPI.of(world, box).reset().join();
-StructureAPI.of(chunk1, chunk2).reset().join();
+StructureAPI.of(world).reset();
+StructureAPI.of(world, box).reset();
+StructureAPI.of(chunk1, chunk2).reset();
 ```
 
 ### 6. Scanning structures and inspecting spawn tables
 
 ```java
-// scan existing structures in the target (cold chunks use streaming ChunkScanAccess, skipping block/light data)
-Map<ChunkCoord, Set<NamespacedKey>> structures = target.scan().join();
+// scan existing structures (HOT chunks dispatch to RegionScheduler; COLD chunks use streaming ChunkScanAccess)
+target.scan().thenAccept(structures -> { /* Map<ChunkCoord, Set<NamespacedKey>> */ });
 
 // query the actual mob list vanilla's NaturalSpawner would produce at a position
-List<String> mobs = StructureAPI.spawnsAt(location, SpawnCategory.MONSTER).join();
+StructureAPI.spawnsAt(location, SpawnCategory.MONSTER).thenAccept(mobs -> { /* List<String> */ });
 ```
 
 ### 7. Custom assembly
@@ -146,14 +147,120 @@ StructureAPI api = MoonriseStructureEngine.builder(plugin, 128)
     .build();
 ```
 
-## Caveats
+---
 
-- **Ocean monument (`minecraft:monument`)**: when reloading `OceanMonumentStructure` from disk, vanilla recomputes
-  the pieces and pins the height to `Y = 39..61`; keep the edited box inside that range.
-- **Nether fortress (`minecraft:fortress`)**: vanilla's spawn logic additionally requires nether bricks below the
-  spawn position when testing the outer bounding box (not the child pieces).
-- **Offline batch editing**: with the server stopped you can edit `.mca` files directly (note the 26.1+ path
-  `world/dimensions/minecraft/overworld/region`):
+## Thread Safety Cheat Sheet (Paper & Folia)
+
+### 1. Never call `.join()` on the main thread or a `RegionScheduler` thread
+
+```java
+// ❌ WRONG: blocking inside an event/command/RegionScheduler thread deadlocks!
+@EventHandler
+public void onInteract(PlayerInteractEvent event) {
+    StructureAPI.of(event.getChunk()).edit().inject(swampHut).apply().join(); // DEADLOCK!
+}
+
+// ✅ RIGHT (Option A): use async callbacks (recommended on both Paper & Folia)
+@EventHandler
+public void onInteract(PlayerInteractEvent event) {
+    Player player = event.getPlayer();
+    StructureAPI.of(event.getChunk())
+        .edit()
+        .inject(swampHut)
+        .apply()
+        .thenAccept(handle ->
+            player.getScheduler().run(plugin, t ->
+                player.sendMessage("Updated: " + handle.report().hotModified()), null)
+        );
+}
+
+// ✅ RIGHT (Option B): call .join() from an async thread
+Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+    StructureHandle handle = StructureAPI.of(world, box).edit().inject(swampHut).apply().join();
+    Map<ChunkCoord, Set<NamespacedKey>> map = handle.target().scan().join();
+});
+```
+
+### 2. Overlays are thread-safe; newer rules override older rules
+
+```java
+// ✅ Safe from any thread concurrently (reserved synthetic keyspace prevents chunk-load leaks on revoke)
+OverlayHandle h1 = StructureAPI.of(world, box).overlay().inject(swampHut);
+OverlayHandle h2 = StructureAPI.of(world, box).overlay().replace(swampHut, outpost);
+// Spawns pillagers here because h2 was registered after h1
+
+h2.revoke(); // automatically falls back to h1 (witches); double revoke() is idempotent
+h1.revoke();
+```
+
+### 3. Pin chunks for `MEMORY_ONLY`, or prefer the default `HYBRID`
+
+```java
+// ❌ WRONG: without a ticket, Folia / 26.3 may evict a chunk before MEMORY_ONLY runs
+world.getChunkAtAsync(cx, cz, true).thenAccept(chunk ->
+    StructureAPI.of(world, List.of(new ChunkCoord(cx, cz), new ChunkCoord(cx + 1, cz - 1)))
+        .edit().memoryOnly().inject(swampHut).apply()
+);
+
+// ✅ RIGHT (Option A): use .hybrid() (default) — handles HOT & COLD safely with per-chunk cold serialization
+StructureAPI.of(world, coords).edit().hybrid().inject(swampHut).apply();
+
+// ✅ RIGHT (Option B): if you specifically need .memoryOnly(), hold a plugin chunk ticket
+Bukkit.getRegionScheduler().execute(plugin, world, cx, cz, () -> {
+    world.addPluginChunkTicket(cx, cz, plugin);
+    StructureAPI.of(world, cx, cz).edit().memoryOnly().inject(swampHut).apply()
+        .whenComplete((h, err) ->
+            Bukkit.getRegionScheduler().execute(plugin, world, cx, cz,
+                () -> world.removePluginChunkTicket(cx, cz, plugin)));
+});
+```
+
+### 4. Custom `BlockMutationBackend` must hop to `RegionScheduler` before touching blocks
+
+```java
+// ✅ RIGHT: applyBlocks may be called from async/IO threads — dispatch block writes per chunk
+BlockMutationBackend safeBlocks = new BlockMutationBackend() {
+    @Override
+    public CompletableFuture<Void> applyBlocks(World world, StructureScope scope, NamespacedKey key) {
+        List<CompletableFuture<Void>> tasks = new ArrayList<>();
+        for (ChunkCoord cc : scope.chunks()) {
+            CompletableFuture<Void> f = new CompletableFuture<>();
+            tasks.add(f);
+            Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
+                try { /* safe to mutate blocks in (cc.x(), cc.z()) here */ f.complete(null); }
+                catch (Throwable t) { f.completeExceptionally(t); }
+            });
+        }
+        return CompletableFuture.allOf(tasks.toArray(new CompletableFuture[0]));
+    }
+
+    @Override
+    public CompletableFuture<Void> restoreBlocks(World world, StructureScope scope) {
+        return CompletableFuture.completedFuture(null);
+    }
+};
+```
+
+---
+
+## Structure-Specific Notes & Caveats
+
+Not all vanilla structures modify `NaturalSpawner` spawn tables. Verified behavior across Paper & Folia (1.21.4 and 26.3):
+
+| Structure | Natural Spawning Effect | Caveats |
+|---|---|---|
+| **Ocean Monument** (`monument`) | Monsters become Guardians; suppresses Glow Squids & Axolotls | **Permanent edit height limit**: on disk reload, vanilla recomputes pieces and pins height to **`Y = 39..61`**. For sky guardian farms (e.g. `Y = 100..120`), use **Overlay** mode |
+| **Nether Fortress** (`fortress`) | Monsters become Blazes, Zombified Piglins, Wither Skeletons, Skeletons, Magma Cubes | StructureAPI's synthetic piece covers the entire `StructureBox`, matching vanilla's `structureHasPieceAt` **without requiring Nether Bricks below**. Works in Overworld & Nether |
+| **Swamp Hut** (`swamp_hut`) | Monsters become Witches; Animals become Cats | Works across Overworld, Nether, and The End; exact 1×1×1 block bounds |
+| **Pillager Outpost** (`pillager_outpost`) | Monsters become Pillagers | Replaces normal monster spawns immediately inside the box |
+| **Ancient City** (`ancient_city`) | Empty monster table (blocks all natural monster spawns) | Useful for creating mob-free safe zones |
+| **Trial Chambers** (`trial_chambers`) | Empty monster & animal tables (blocks natural spawns) | Breezes and trial mobs come from Trial Spawner blocks, not `NaturalSpawner` |
+| **Worldgen-only structures** (`mansion`, `bastion_remnant`, `end_city`, `stronghold`, `igloo`, `village_*`, `mineshaft*`, and the 18 `abandoned_camp_*` variants in 26.3) | No `NaturalSpawner` override (falls back to biome spawns) | Their signature mobs (evokers, vindicators, piglin brutes, shulkers, etc.) spawn once during worldgen; `scan()` and `/locate` still recognize injected structures normally |
+
+### Offline `.mca` batch editing
+
+With the server stopped you can edit `.mca` files directly (26.1+ path `world/dimensions/minecraft/overworld/region`,
+1.21.x path `world/region`):
 
 ```bash
 python3 tools/mca_structure_tool.py inject \
