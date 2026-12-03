@@ -14,20 +14,24 @@ import java.util.function.Predicate;
 
 /**
  * In-memory overlay hook invoked by the ASM-generated StructureManager proxy.
- * Uses chunk-keyed spatial indexing, exact-typed MethodHandles, and zero-allocation fast paths.
+ * Uses chunk-keyed spatial indexing, exact-typed MethodHandles, owner isolation,
+ * and idempotent named-key replacement with zero hot-path overhead.
  */
 public final class StructureOverlayHook {
 
+    static final String GLOBAL_OWNER = "__global__";
     private static final long SYN_Z_MASK = ((long) Integer.MIN_VALUE) << 32;
     private static final int SPATIAL_INDEX_MAX_CHUNKS = 64;
 
-    record AddRule(long id, Object nmsStructure, Object structureStart, StructureBox box, long syntheticKey, boolean indexed, boolean bukkitVisible) {
-        boolean intersectsChunk(int cx, int cz) { return box == null || (cx >= box.minChunkX() && cx <= box.maxChunkX() && cz >= box.minChunkZ() && cz <= box.maxChunkZ()); }
+    record AddRule(long id, String owner, String compositeKey, Object nmsStructure, Object structureStart,
+                   StructureBox box, long syntheticKey, boolean indexed, boolean bukkitVisible) {
         boolean contains(int x, int y, int z) { return box == null || box.contains(x, y, z); }
+        boolean intersectsChunk(int cx, int cz) { return box == null || (cx >= box.minChunkX() && cx <= box.maxChunkX() && cz >= box.minChunkZ() && cz <= box.maxChunkZ()); }
     }
-    record HideRule(long id, Object nmsStructure, StructureBox boxOrNull, boolean indexed, boolean bukkitVisible) {
-        boolean intersectsChunk(int cx, int cz) { return boxOrNull == null || (cx >= boxOrNull.minChunkX() && cx <= boxOrNull.maxChunkX() && cz >= boxOrNull.minChunkZ() && cz <= boxOrNull.maxChunkZ()); }
+    record HideRule(long id, String owner, String compositeKey, Object nmsStructure, StructureBox boxOrNull,
+                    boolean indexed, boolean bukkitVisible) {
         boolean contains(int x, int y, int z) { return boxOrNull == null || boxOrNull.contains(x, y, z); }
+        boolean intersectsChunk(int cx, int cz) { return boxOrNull == null || (cx >= boxOrNull.minChunkX() && cx <= boxOrNull.maxChunkX() && cz >= boxOrNull.minChunkZ() && cz <= boxOrNull.maxChunkZ()); }
     }
 
     // Spatial chunk-keyed indexes for bounded boxes (<= 64 chunks) + global fallback lists
@@ -40,10 +44,13 @@ public final class StructureOverlayHook {
     private final ConcurrentHashMap<Object, CopyOnWriteArrayList<AddRule>> addByStruct = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Object, CopyOnWriteArrayList<HideRule>> hideByStruct = new ConcurrentHashMap<>();
 
-    // Rule ID registry for O(1) revocation
+    // Rule ID, owner, and named-key registries (never touched on hot query path!)
     private final ConcurrentHashMap<Long, AddRule> addById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, HideRule> hideById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AddRule> synKeyToRule = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Set<Long>> ruleIdsByOwner = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> ruleIdByCompositeKey = new ConcurrentHashMap<>();
+    private final Object namedKeyLock = new Object();
 
     private final AtomicLong nextRuleId = new AtomicLong(1);
     private final AtomicInteger nextSynSeq = new AtomicInteger(1);
@@ -78,17 +85,41 @@ public final class StructureOverlayHook {
         return (int) (k >>> 32) == Integer.MIN_VALUE;
     }
 
-    long addInjectRule(Object nmsStructure, Object start, StructureBox box, boolean bukkitVisible) {
+    static String normalizeOwner(String owner) {
+        return (owner == null || owner.isBlank()) ? GLOBAL_OWNER : owner;
+    }
+
+    private static String buildCompositeKey(String owner, String ruleKey) {
+        return (ruleKey == null || ruleKey.isBlank()) ? null : (owner + "\0" + ruleKey);
+    }
+
+    long addInjectRule(Object nmsStructure, Object start, StructureBox box, boolean bukkitVisible, String owner, String ruleKey) {
+        String normOwner = normalizeOwner(owner);
+        String cKey = buildCompositeKey(normOwner, ruleKey);
+        if (cKey != null) {
+            synchronized (namedKeyLock) {
+                Long oldId = ruleIdByCompositeKey.remove(cKey);
+                if (oldId != null) removeRuleById(oldId);
+                return insertAddRule(normOwner, cKey, nmsStructure, start, box, bukkitVisible);
+            }
+        }
+        return insertAddRule(normOwner, null, nmsStructure, start, box, bukkitVisible);
+    }
+
+    private long insertAddRule(String normOwner, String cKey, Object nmsStructure, Object start, StructureBox box, boolean bukkitVisible) {
         long id = nextRuleId.getAndIncrement();
         int seq = nextSynSeq.getAndIncrement();
         long synKey = SYN_Z_MASK | (seq & 0xFFFFFFFFL);
         boolean indexed = box != null && box.chunkCount() <= SPATIAL_INDEX_MAX_CHUNKS;
-        AddRule r = new AddRule(id, nmsStructure, start, box, synKey, indexed, bukkitVisible);
-        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
+        AddRule r = new AddRule(id, normOwner, cKey, nmsStructure, start, box, synKey, indexed, bukkitVisible);
 
         synKeyToRule.put(synKey, r);
         everEmittedSynKey = true;
         addById.put(id, r);
+        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
+        ruleIdsByOwner.computeIfAbsent(normOwner, k -> ConcurrentHashMap.newKeySet()).add(id);
+        if (cKey != null) ruleIdByCompositeKey.put(cKey, id);
+
         addByStruct.computeIfAbsent(nmsStructure, k -> new CopyOnWriteArrayList<>()).add(r);
         if (indexed) {
             for (int cx = box.minChunkX(); cx <= box.maxChunkX(); cx++) {
@@ -102,13 +133,29 @@ public final class StructureOverlayHook {
         return id;
     }
 
-    long addHideRule(Object nmsStructure, StructureBox boxOrNull, boolean bukkitVisible) {
+    long addHideRule(Object nmsStructure, StructureBox boxOrNull, boolean bukkitVisible, String owner, String ruleKey) {
+        String normOwner = normalizeOwner(owner);
+        String cKey = buildCompositeKey(normOwner, ruleKey);
+        if (cKey != null) {
+            synchronized (namedKeyLock) {
+                Long oldId = ruleIdByCompositeKey.remove(cKey);
+                if (oldId != null) removeRuleById(oldId);
+                return insertHideRule(normOwner, cKey, nmsStructure, boxOrNull, bukkitVisible);
+            }
+        }
+        return insertHideRule(normOwner, null, nmsStructure, boxOrNull, bukkitVisible);
+    }
+
+    private long insertHideRule(String normOwner, String cKey, Object nmsStructure, StructureBox boxOrNull, boolean bukkitVisible) {
         long id = nextRuleId.getAndIncrement();
         boolean indexed = boxOrNull != null && boxOrNull.chunkCount() <= SPATIAL_INDEX_MAX_CHUNKS;
-        HideRule r = new HideRule(id, nmsStructure, boxOrNull, indexed, bukkitVisible);
-        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
+        HideRule r = new HideRule(id, normOwner, cKey, nmsStructure, boxOrNull, indexed, bukkitVisible);
 
         hideById.put(id, r);
+        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
+        ruleIdsByOwner.computeIfAbsent(normOwner, k -> ConcurrentHashMap.newKeySet()).add(id);
+        if (cKey != null) ruleIdByCompositeKey.put(cKey, id);
+
         hideByStruct.computeIfAbsent(nmsStructure, k -> new CopyOnWriteArrayList<>()).add(r);
         if (indexed) {
             for (int cx = boxOrNull.minChunkX(); cx <= boxOrNull.maxChunkX(); cx++) {
@@ -122,11 +169,19 @@ public final class StructureOverlayHook {
         return id;
     }
 
-    void removeRuleById(long id) {
+    boolean removeRuleById(long id) {
+        boolean removed = false;
         AddRule ar = addById.remove(id);
         if (ar != null) {
+            removed = true;
             if (ar.bukkitVisible()) bukkitVisibleCount.decrementAndGet();
             synKeyToRule.remove(ar.syntheticKey());
+            if (ar.compositeKey() != null) ruleIdByCompositeKey.remove(ar.compositeKey(), id);
+            Set<Long> ownSet = ruleIdsByOwner.get(ar.owner());
+            if (ownSet != null) {
+                ownSet.remove(id);
+                if (ownSet.isEmpty()) ruleIdsByOwner.remove(ar.owner(), ownSet);
+            }
             CopyOnWriteArrayList<AddRule> sList = addByStruct.get(ar.nmsStructure());
             if (sList != null) sList.remove(ar);
             if (ar.indexed()) {
@@ -147,7 +202,14 @@ public final class StructureOverlayHook {
         }
         HideRule hr = hideById.remove(id);
         if (hr != null) {
+            removed = true;
             if (hr.bukkitVisible()) bukkitVisibleCount.decrementAndGet();
+            if (hr.compositeKey() != null) ruleIdByCompositeKey.remove(hr.compositeKey(), id);
+            Set<Long> ownSet = ruleIdsByOwner.get(hr.owner());
+            if (ownSet != null) {
+                ownSet.remove(id);
+                if (ownSet.isEmpty()) ruleIdsByOwner.remove(hr.owner(), ownSet);
+            }
             CopyOnWriteArrayList<HideRule> sList = hideByStruct.get(hr.nmsStructure());
             if (sList != null) sList.remove(hr);
             if (hr.indexed()) {
@@ -166,6 +228,7 @@ public final class StructureOverlayHook {
                 globalHideRules.remove(hr);
             }
         }
+        return removed;
     }
 
     boolean isRuleActive(long id) {
@@ -189,9 +252,26 @@ public final class StructureOverlayHook {
         }
         int removed = 0;
         for (Long id : toRemove) {
-            boolean existed = addById.containsKey(id) || hideById.containsKey(id);
-            removeRuleById(id);
-            if (existed) removed++;
+            if (removeRuleById(id)) removed++;
+        }
+        return removed;
+    }
+
+    int removeByOwner(String owner, StructureBox boxOrNull) {
+        String normOwner = normalizeOwner(owner);
+        Set<Long> ids = ruleIdsByOwner.get(normOwner);
+        if (ids == null || ids.isEmpty()) return 0;
+        int removed = 0;
+        for (Long id : new ArrayList<>(ids)) {
+            AddRule ar = addById.get(id);
+            if (ar != null) {
+                if (boxesIntersect(ar.box(), boxOrNull) && removeRuleById(id)) removed++;
+                continue;
+            }
+            HideRule hr = hideById.get(id);
+            if (hr != null) {
+                if (boxesIntersect(hr.boxOrNull(), boxOrNull) && removeRuleById(id)) removed++;
+            }
         }
         return removed;
     }
@@ -206,6 +286,8 @@ public final class StructureOverlayHook {
         addByStruct.clear();
         hideByStruct.clear();
         synKeyToRule.clear();
+        ruleIdsByOwner.clear();
+        ruleIdByCompositeKey.clear();
         bukkitVisibleCount.set(0);
     }
 
@@ -219,7 +301,7 @@ public final class StructureOverlayHook {
         return maxId;
     }
 
-    // --- ASM Proxy Callbacks ---
+    // --- ASM Proxy Callbacks (hot path: zero owner/key map access!) ---
 
     /**
      * Proxy callback: merges overlay rules into the vanilla {@code getAllStructuresAt(BlockPos)} result.
@@ -265,8 +347,10 @@ public final class StructureOverlayHook {
                 if (hasLocalHide) merged = applyHides(base, merged, localHides, x, y, z);
                 if (hasGlobalHide) merged = applyHides(base, merged, globalHideRules, x, y, z);
             }
-            if (hasLocalAdd) merged = applyAdds(base, merged, localAdds, x, y, z);
-            if (hasGlobalAdd) merged = applyAdds(base, merged, globalAddRules, x, y, z);
+            // Insert newest AddRules FIRST into a LinkedHashMap so vanilla's first-match spawnOverrides always honors newest-rule-wins!
+            if (hasLocalAdd || hasGlobalAdd) {
+                merged = applyAddsNewestFirst(base, merged, hasLocalAdd ? localAdds : null, hasGlobalAdd ? globalAddRules : null, x, y, z);
+            }
             return merged != null ? merged : base;
         } catch (Throwable t) { return base; }
     }
@@ -282,13 +366,36 @@ public final class StructureOverlayHook {
         return merged;
     }
 
-    private Map<Object, Object> applyAdds(Map<Object, Object> base, Map<Object, Object> merged,
-                                          List<AddRule> rules, int x, int y, int z) throws Throwable {
-        for (AddRule ar : rules) {
-            if (!ar.contains(x, y, z)) continue;
-            if (maxMatchingHideId(ar.nmsStructure(), x, y, z) > ar.id()) continue;
-            if (merged == null) merged = new LinkedHashMap<>(base);
-            Object existing = merged.get(ar.nmsStructure());
+    private Map<Object, Object> applyAddsNewestFirst(Map<Object, Object> base, Map<Object, Object> hiddenBase,
+                                                     List<AddRule> localAdds, List<AddRule> globalAdds,
+                                                     int x, int y, int z) throws Throwable {
+        List<AddRule> matching = null;
+        if (localAdds != null) {
+            for (int i = localAdds.size() - 1; i >= 0; i--) {
+                AddRule ar = localAdds.get(i);
+                if (ar.contains(x, y, z) && maxMatchingHideId(ar.nmsStructure(), x, y, z) < ar.id()) {
+                    if (matching == null) matching = new ArrayList<>(4);
+                    matching.add(ar);
+                }
+            }
+        }
+        if (globalAdds != null) {
+            for (int i = globalAdds.size() - 1; i >= 0; i--) {
+                AddRule ar = globalAdds.get(i);
+                if (ar.contains(x, y, z) && maxMatchingHideId(ar.nmsStructure(), x, y, z) < ar.id()) {
+                    if (matching == null) matching = new ArrayList<>(4);
+                    matching.add(ar);
+                }
+            }
+        }
+        if (matching == null) return hiddenBase;
+        if (matching.size() > 1) {
+            matching.sort((a, b) -> Long.compare(b.id(), a.id())); // newest rule ID first
+        }
+        Map<Object, Object> src = (hiddenBase != null) ? hiddenBase : base;
+        Map<Object, Object> merged = new LinkedHashMap<>(src.size() + matching.size());
+        for (AddRule ar : matching) {
+            Object existing = merged.containsKey(ar.nmsStructure()) ? merged.get(ar.nmsStructure()) : src.get(ar.nmsStructure());
             Object copy = mhNewLongOpenHashSetExact.invokeExact();
             if (existing != null && !(boolean) mhLongSetIsEmptyExact.invokeExact(existing)) {
                 Object it = mhLongSetIteratorExact.invokeExact(existing);
@@ -298,6 +405,9 @@ public final class StructureOverlayHook {
             }
             boolean ignored = (boolean) mhLongSetAddExact.invokeExact(copy, ar.syntheticKey());
             merged.put(ar.nmsStructure(), copy);
+        }
+        for (Map.Entry<Object, Object> e : src.entrySet()) {
+            merged.putIfAbsent(e.getKey(), e.getValue());
         }
         return merged;
     }
@@ -317,7 +427,6 @@ public final class StructureOverlayHook {
         if (!everEmittedSynKey) return longSet;
         try {
             if ((boolean) mhLongSetIsEmptyExact.invokeExact(longSet)) return longSet;
-            // Pass 1: zero-allocation LongIterator check
             Object it1 = mhLongSetIteratorExact.invokeExact(longSet);
             boolean hasSyn = false;
             while ((boolean) mhLongIterHasNextExact.invokeExact(it1)) {
@@ -328,7 +437,6 @@ public final class StructureOverlayHook {
             }
             if (!hasSyn) return longSet;
 
-            // Pass 2: split synthetic keys out without boxing
             Object realOnly = mhNewLongOpenHashSetExact.invokeExact();
             Object it2 = mhLongSetIteratorExact.invokeExact(longSet);
             while ((boolean) mhLongIterHasNextExact.invokeExact(it2)) {

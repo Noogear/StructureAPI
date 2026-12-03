@@ -128,12 +128,22 @@ public final class StructureEngine implements StructureAPI {
             StructureBox overlayBox = (kind == KIND_WORLD) ? null : boxOrNull;
             return new OverlayBuilder() {
                 private boolean bukkitVisible = false;
+                private String ownerName = null;
+                private String ruleKey = null;
                 @Override public OverlayBuilder visibleToBukkitApi(boolean visible) { this.bukkitVisible = visible; return this; }
-                @Override public OverlayHandle inject(NamespacedKey k) { return overlays.inject(world, k, overlayBox, bukkitVisible); }
-                @Override public OverlayHandle hide(NamespacedKey k) { return overlays.hide(world, k, overlayBox, bukkitVisible); }
-                @Override public OverlayHandle replace(NamespacedKey f, NamespacedKey t) { return overlays.replace(world, f, t, overlayBox, bukkitVisible); }
-                @Override public void clearAll() { overlays.clearWorld(world); }
-                @Override public int clearScope() { return overlays.clearBox(world, overlayBox); }
+                @Override public OverlayBuilder owner(String owner) { this.ownerName = (owner != null && !owner.isBlank()) ? owner : null; return this; }
+                @Override public OverlayBuilder key(String key) { this.ruleKey = (key != null && !key.isBlank()) ? key : null; return this; }
+                @Override public OverlayHandle inject(NamespacedKey k) { return overlays.inject(world, k, overlayBox, bukkitVisible, ownerName, ruleKey); }
+                @Override public OverlayHandle hide(NamespacedKey k) { return overlays.hide(world, k, overlayBox, bukkitVisible, ownerName, ruleKey); }
+                @Override public OverlayHandle replace(NamespacedKey f, NamespacedKey t) { return overlays.replace(world, f, t, overlayBox, bukkitVisible, ownerName, ruleKey); }
+                @Override public void clearAll() {
+                    if (ownerName != null) overlays.clearOwnerWorld(world, ownerName);
+                    else overlays.clearWorld(world);
+                }
+                @Override public int clearScope() {
+                    if (ownerName != null) return overlays.clearOwnerBox(world, overlayBox, ownerName);
+                    return overlays.clearBox(world, overlayBox);
+                }
                 @Override public boolean restoreVanilla() { return overlays.uninstall(world); }
             };
         }
@@ -171,12 +181,14 @@ public final class StructureEngine implements StructureAPI {
         private final StructureBox boxOrNull; private final List<ChunkCoord> coordsOrNull;
         private final List<MutationOp> ops = new ArrayList<>();
         private ExecutionStrategy strategy = ExecutionStrategy.HYBRID;
+        private boolean generateMissingChunks = false;
         private BlockMutationBackend blockOverride;
 
         EditBuilderImpl(World world, byte kind, StructureBox boxOrNull, List<ChunkCoord> coordsOrNull) {
             this.world = world; this.kind = kind; this.boxOrNull = boxOrNull; this.coordsOrNull = coordsOrNull;
         }
         @Override public StructureEditBuilder strategy(ExecutionStrategy s) { this.strategy = Objects.requireNonNull(s); return this; }
+        @Override public StructureEditBuilder generateMissingChunks(boolean generate) { this.generateMissingChunks = generate; return this; }
         @Override public StructureEditBuilder withBlocks(BlockMutationBackend b) { this.blockOverride = b; return this; }
         @Override public StructureEditBuilder inject(NamespacedKey k) { ops.add(new MutationOp.Inject(Objects.requireNonNull(k))); return this; }
         @Override public StructureEditBuilder replace(NamespacedKey f, NamespacedKey t) { ops.add(new MutationOp.Replace(f, Objects.requireNonNull(t))); return this; }
@@ -191,7 +203,7 @@ public final class StructureEngine implements StructureAPI {
             CompletableFuture<OperationReport> chain = CompletableFuture.completedFuture(OperationReport.empty());
             for (MutationOp op : ops) {
                 chain = chain.thenCompose(acc ->
-                    persistence.execute(world, scope, op, strategy).thenCompose(rep -> {
+                    persistence.execute(world, scope, op, strategy, generateMissingChunks).thenCompose(rep -> {
                         CompletableFuture<Void> blk = switch (op) {
                             case MutationOp.Inject inj -> effBlocks.applyBlocks(world, scope, inj.structureKey());
                             case MutationOp.Replace r -> effBlocks.applyBlocks(world, scope, r.toKey());

@@ -54,6 +54,21 @@ public interface PersistenceBackend {
     CompletableFuture<OperationReport> execute(World world, StructureScope scope, MutationOp op, ExecutionStrategy strategy);
 
     /**
+     * Replays one mutation across a scope, optionally generating chunks that do not yet exist on disk.
+     *
+     * @param world                 target world
+     * @param scope                 chunks and bounds to mutate
+     * @param op                    operation to apply
+     * @param strategy              routing strategy for HOT/COLD chunks
+     * @param generateMissingChunks whether to generate ungenerated chunks instead of skipping them
+     * @return a future completing with per-batch metrics
+     */
+    default CompletableFuture<OperationReport> execute(World world, StructureScope scope, MutationOp op,
+                                                       ExecutionStrategy strategy, boolean generateMissingChunks) {
+        return execute(world, scope, op, strategy);
+    }
+
+    /**
      * Exports the structure data of a scope into an immutable snapshot.
      *
      * @param world target world

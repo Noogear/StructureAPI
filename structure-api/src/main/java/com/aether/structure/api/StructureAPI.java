@@ -34,8 +34,10 @@ public interface StructureAPI {
     /**
      * Process-wide registry holding the single active {@link StructureAPI} implementation.
      *
-     * <p>Usually populated by the {@code structure-plugin} wrapper on enable. If an application
-     * embeds {@code structure-moonrise} directly, it must register the engine itself.</p>
+     * <p>Populated either by the {@code structure-plugin} wrapper, or by an embedding plugin calling
+     * {@code MoonriseStructureEngine#acquireOrCreate(Plugin)} (which also shares one ASM proxy) or
+     * {@link #register(StructureAPI)} directly. Use {@link #registerIfAbsent(StructureAPI)} when
+     * several plugins may race to install an instance.</p>
      */
     final class Provider {
 
@@ -49,6 +51,26 @@ public interface StructureAPI {
          * @param api implementation to expose; must not be {@code null}
          */
         public static void register(StructureAPI api) { instance = Objects.requireNonNull(api); }
+
+        /**
+         * Whether an implementation is currently registered.
+         *
+         * @return {@code true} if {@link #get()} will succeed
+         */
+        public static boolean isRegistered() { return instance != null; }
+
+        /**
+         * Atomically registers {@code api} only if no implementation is registered yet.
+         *
+         * @param api implementation to install if absent
+         * @return {@code true} if installed, {@code false} if one was already registered
+         */
+        public static synchronized boolean registerIfAbsent(StructureAPI api) {
+            Objects.requireNonNull(api);
+            if (instance != null) return false;
+            instance = api;
+            return true;
+        }
 
         /** Removes the current implementation, after which {@link #get()} throws. */
         public static void unregister() { instance = null; }

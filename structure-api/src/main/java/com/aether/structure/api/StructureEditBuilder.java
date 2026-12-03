@@ -44,6 +44,26 @@ public interface StructureEditBuilder {
     default StructureEditBuilder diskOnly() { return strategy(ExecutionStrategy.DISK_ONLY); }
 
     /**
+     * Controls whether permanent edits should generate chunks that do not yet exist on disk.
+     *
+     * <p>Disabled by default so ungenerated chunks are safely skipped instead of inflating the
+     * world. When enabled (with {@link ExecutionStrategy#HYBRID} or
+     * {@link ExecutionStrategy#DISK_ONLY}), missing chunks are generated asynchronously under the
+     * cold-IO concurrency limiter and mutated on their owning region thread.</p>
+     *
+     * @param generate {@code true} to generate missing chunks, {@code false} to skip them
+     * @return this builder
+     */
+    StructureEditBuilder generateMissingChunks(boolean generate);
+
+    /**
+     * Generates chunks that do not yet exist on disk instead of skipping them.
+     *
+     * @return this builder
+     */
+    default StructureEditBuilder generateMissingChunks() { return generateMissingChunks(true); }
+
+    /**
      * Overrides the block backend for this edit only.
      *
      * @param blockBackend backend that places or clears the actual blocks

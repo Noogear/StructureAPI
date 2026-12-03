@@ -3,25 +3,107 @@ package com.aether.structure.moonrise;
 import com.aether.structure.api.StructureAPI;
 import com.aether.structure.api.StructureEngine;
 import com.aether.structure.api.spi.NoOpBlockBackend;
+import com.aether.structure.api.spi.OverlayBackend;
+import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.RegisteredServiceProvider;
+import org.bukkit.plugin.ServicePriority;
+
+import java.util.Map;
 
 /**
  * Public entry point of the Paper/Folia implementation.
  *
- * <p>This is the only class an embedding plugin needs to touch: it wires the Moonrise-backed
- * overlay and persistence SPIs into a {@link StructureEngine}. Either register the result manually
- * with {@link StructureAPI.Provider#register(StructureAPI)} or rely on the {@code structure-plugin}
- * wrapper, which does it on enable.</p>
+ * <p>Supports 3-tier multi-plugin discovery via {@link #acquireOrCreate(Plugin)}:
+ * (1) direct reuse of an already-registered {@link StructureAPI} / Bukkit {@code ServicesManager}
+ * instance with zero forwarding overhead, (2) fallback to the JVM shared overlay dispatcher in
+ * {@code System.getProperties()} when shaded and relocated by multiple plugins, or (3) installing
+ * the single host ASM proxy and publishing the shared bridge.</p>
  */
 public final class MoonriseStructureEngine {
 
     private MoonriseStructureEngine() {}
 
     /**
-     * Builds an engine with default settings (64 concurrent cold chunk IO operations).
+     * Acquires an existing shared {@link StructureAPI} instance if present (via {@code Provider} or
+     * Bukkit {@code ServicesManager}), attaches to an existing JVM shared overlay bridge if another
+     * relocated plugin installed the ASM proxy, or creates and publishes the host engine.
+     *
+     * @param plugin owning plugin
+     * @return a ready {@link StructureAPI} instance
+     * @throws Exception if runtime handles cannot be resolved
+     */
+    public static synchronized StructureAPI acquireOrCreate(Plugin plugin) throws Exception {
+        if (StructureAPI.Provider.isRegistered()) {
+            return StructureAPI.Provider.get();
+        }
+        RegisteredServiceProvider<StructureAPI> svc =
+                Bukkit.getServicesManager().getRegistration(StructureAPI.class);
+        if (svc != null && svc.getProvider() != null) {
+            StructureAPI.Provider.registerIfAbsent(svc.getProvider());
+            return svc.getProvider();
+        }
+
+        MoonriseHandles handles = new MoonriseHandles();
+        Object existingBridge = System.getProperties().get(MoonriseOverlayBackend.SHARED_BRIDGE_KEY);
+        if (existingBridge instanceof Map<?, ?> bridge) {
+            OverlayBackend clientOverlay = new BridgedOverlayBackend(plugin, bridge);
+            StructureAPI bridged = StructureEngine.builder()
+                    .overlays(clientOverlay)
+                    .persistence(new MoonrisePersistenceBackend(plugin, handles, 64))
+                    .blocks(NoOpBlockBackend.INSTANCE)
+                    .build();
+            StructureAPI.Provider.registerIfAbsent(bridged);
+            return bridged;
+        }
+
+        MoonriseOverlayBackend hostOverlay = new MoonriseOverlayBackend(plugin, handles);
+        StructureAPI host = StructureEngine.builder()
+                .overlays(hostOverlay)
+                .persistence(new MoonrisePersistenceBackend(plugin, handles, 64))
+                .blocks(NoOpBlockBackend.INSTANCE)
+                .build();
+        System.getProperties().putIfAbsent(MoonriseOverlayBackend.SHARED_BRIDGE_KEY, hostOverlay.exportSharedBridge());
+        Bukkit.getServicesManager().register(StructureAPI.class, host, plugin, ServicePriority.Normal);
+        StructureAPI.Provider.registerIfAbsent(host);
+        return host;
+    }
+
+    /**
+     * Releases resources held by {@code plugin} on shutdown: cleans up its owned overlay rules,
+     * decrements the shared proxy reference count (uninstalling the ASM proxy when the last user
+     * exits), and unregisters Bukkit service / provider entries owned by {@code plugin}.
+     *
+     * @param plugin shutting-down plugin
+     */
+    public static synchronized void release(Plugin plugin) {
+        try {
+            if (StructureAPI.Provider.isRegistered()) {
+                StructureAPI api = StructureAPI.Provider.get();
+                OverlayBackend ov = api.overlays();
+                ov.clearOwnerAllWorlds(plugin.getName());
+                if (ov instanceof MoonriseOverlayBackend host) {
+                    host.releaseShared();
+                } else if (ov instanceof BridgedOverlayBackend client) {
+                    client.releaseShared();
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Bukkit.getServicesManager().unregisterAll(plugin);
+        } catch (Throwable ignored) {}
+        StructureAPI.Provider.unregister();
+    }
+
+    /**
+     * Builds a plain engine with default settings (64 concurrent cold chunk IO operations).
+     *
+     * <p>The result is <em>not</em> registered: pass it to
+     * {@link StructureAPI.Provider#register(StructureAPI)} yourself, or use
+     * {@link #acquireOrCreate(Plugin)} which also handles registration and proxy sharing.</p>
      *
      * @param plugin owning plugin, used for scheduling and event registration
-     * @return a ready-to-register API instance, not yet registered
+     * @return an unregistered API instance
      * @throws Exception if the runtime Moonrise/NMS handles cannot be resolved
      */
     public static StructureAPI createDefault(Plugin plugin) throws Exception { return builder(plugin, 64).build(); }
@@ -37,6 +119,9 @@ public final class MoonriseStructureEngine {
 
     /**
      * Starts a customised engine assembly.
+     *
+     * <p>The returned builder is not registered automatically; pass {@link StructureEngine.Builder#build()}
+     * to {@link StructureAPI.Provider#register(StructureAPI)} yourself.</p>
      *
      * @param plugin              owning plugin, used for scheduling and event registration
      * @param maxConcurrentColdIo maximum simultaneous cold chunk region-file operations; values

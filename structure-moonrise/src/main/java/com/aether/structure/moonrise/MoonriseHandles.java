@@ -25,6 +25,7 @@ import java.util.function.BiFunction;
 final class MoonriseHandles {
 
     final boolean isFolia;
+    final boolean isLegacyPaperIo;
 
     final MethodHandle mhWorldHandle;
     final MethodHandle mhGetScheduler;
@@ -48,6 +49,7 @@ final class MoonriseHandles {
 
     final MethodHandle mhLoadDataAsync;
     final MethodHandle mhScheduleSave;
+    final MethodHandle mhGetPendingWrite;
     final Object regionTypeChunkData;
 
     final MethodHandle mhNewChunkPos;
@@ -95,6 +97,7 @@ final class MoonriseHandles {
     final MethodHandle mhNbtReadCompressed;
     final MethodHandle mhNbtUnlimited;
     final MethodHandle mhCreateStructures;
+    final boolean createStructuresHasDimension;
     final MethodHandle mhGetMobsAt;
     final MethodHandle mhLevelGetBiome;
     final boolean getMobsAtUsesLevel;
@@ -104,9 +107,8 @@ final class MoonriseHandles {
     final MethodHandle mhSyncMapCompute;
 
     final MethodHandle mhScanChunk;
-    final Constructor<?> ctorFieldSelector;
-    final Constructor<?> ctorCollectFields;
-    final Object compoundTagType;
+    final MethodHandle mhNewCollectFields;
+    final Object structuresFieldSelectorArray;
     final MethodHandle mhCollectFieldsResult;
 
     final MethodHandle mhWeightedUnwrap;
@@ -140,9 +142,16 @@ final class MoonriseHandles {
         Class<?> clsCraftWorld = Class.forName("org.bukkit.craftbukkit.CraftWorld");
         Class<?> clsCraftStruct = Class.forName("org.bukkit.craftbukkit.generator.structure.CraftStructure");
         Class<?> clsServerLevel = Class.forName("net.minecraft.server.level.ServerLevel");
-        Class<?> clsScheduler = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler");
-        Class<?> clsHolderMgr = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager");
-        Class<?> clsNewHolder = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder");
+        Class<?> clsScheduler, clsHolderMgr, clsNewHolder;
+        try {
+            clsScheduler = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler");
+            clsHolderMgr = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager");
+            clsNewHolder = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder");
+        } catch (ClassNotFoundException e) {
+            clsScheduler = Class.forName("io.papermc.paper.chunk.system.scheduling.ChunkTaskScheduler");
+            clsHolderMgr = Class.forName("io.papermc.paper.chunk.system.scheduling.ChunkHolderManager");
+            clsNewHolder = Class.forName("io.papermc.paper.chunk.system.scheduling.NewChunkHolder");
+        }
         Class<?> clsChunkAccess = Class.forName("net.minecraft.world.level.chunk.ChunkAccess");
         Class<?> clsStructure = Class.forName("net.minecraft.world.level.levelgen.structure.Structure");
         Class<?> clsStructureStart = Class.forName("net.minecraft.world.level.levelgen.structure.StructureStart");
@@ -151,8 +160,20 @@ final class MoonriseHandles {
         Class<?> clsChunkPos = Class.forName("net.minecraft.world.level.ChunkPos");
         Class<?> clsBlockPos = Class.forName("net.minecraft.core.BlockPos");
         Class<?> clsServerChunkCache = Class.forName("net.minecraft.server.level.ServerChunkCache");
-        Class<?> clsRegionIO = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO");
-        Class<?> clsRegionType = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO$RegionFileType");
+        Class<?> clsRegionIO, clsRegionType;
+        try {
+            clsRegionIO = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO");
+            clsRegionType = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO$RegionFileType");
+        } catch (ClassNotFoundException e1) {
+            try {
+                clsRegionIO = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.RegionFileIOThread");
+                clsRegionType = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.RegionFileIOThread$RegionFileType");
+            } catch (ClassNotFoundException e2) {
+                clsRegionIO = Class.forName("io.papermc.paper.chunk.system.io.RegionFileIOThread");
+                clsRegionType = Class.forName("io.papermc.paper.chunk.system.io.RegionFileIOThread$RegionFileType");
+            }
+        }
+        this.isLegacyPaperIo = clsRegionIO.getName().startsWith("io.papermc.");
         this.clsCompoundTag = Class.forName("net.minecraft.nbt.CompoundTag");
         this.clsByteArrayTag = Class.forName("net.minecraft.nbt.ByteArrayTag");
         this.clsLongArrayTag = Class.forName("net.minecraft.nbt.LongArrayTag");
@@ -164,7 +185,10 @@ final class MoonriseHandles {
         Class<?> clsLongIter = Class.forName("it.unimi.dsi.fastutil.longs.LongIterator");
 
         this.mhWorldHandle = lookup.unreflect(clsCraftWorld.getMethod("getHandle"));
-        this.mhGetScheduler = lookup.unreflect(clsServerLevel.getMethod("moonrise$getChunkTaskScheduler"));
+        MethodHandle tmpGetSched;
+        try { tmpGetSched = lookup.unreflect(clsServerLevel.getMethod("moonrise$getChunkTaskScheduler")); }
+        catch (NoSuchMethodException e) { tmpGetSched = lookup.unreflectGetter(clsServerLevel.getField("chunkTaskScheduler")); }
+        this.mhGetScheduler = tmpGetSched;
         this.mhGetHolderMgr = lookup.unreflectGetter(clsScheduler.getField("chunkHolderManager"));
         this.mhGetChunkHolder = lookup.unreflect(clsHolderMgr.getMethod("getChunkHolder", int.class, int.class));
         this.mhHolderCurrentChunk = lookup.unreflect(clsNewHolder.getMethod("getCurrentChunk"));
@@ -180,7 +204,12 @@ final class MoonriseHandles {
         this.mhChunkRefsField = lookup.unreflectGetter(fRefs);
 
         this.mhChunkPdcField = lookup.unreflectGetter(clsChunkAccess.getField("persistentDataContainer"));
-        this.mhChunkMarkUnsaved = lookup.unreflect(clsChunkAccess.getMethod("markUnsaved"));
+        MethodHandle tmpUnsaved;
+        try { tmpUnsaved = lookup.unreflect(clsChunkAccess.getMethod("markUnsaved")); }
+        catch (NoSuchMethodException e) {
+            tmpUnsaved = MethodHandles.insertArguments(lookup.unreflect(clsChunkAccess.getMethod("setUnsaved", boolean.class)), 1, true);
+        }
+        this.mhChunkMarkUnsaved = tmpUnsaved;
         this.mhBukkitToNmsStruct = lookup.unreflect(clsCraftStruct.getMethod("bukkitToMinecraft", Structure.class));
         this.mhNmsToBukkitStruct = lookup.unreflect(clsCraftStruct.getMethod("minecraftToBukkit", clsStructure));
         this.mhLevelStructMgr = lookup.unreflect(clsServerLevel.getMethod("structureManager"));
@@ -197,6 +226,12 @@ final class MoonriseHandles {
                 clsServerLevel, int.class, int.class, clsRegionType, BiConsumer.class, boolean.class));
         this.mhScheduleSave = lookup.unreflect(clsRegionIO.getMethod("scheduleSave",
                 clsServerLevel, int.class, int.class, clsCompoundTag, clsRegionType));
+        MethodHandle tmpPending = null;
+        try {
+            tmpPending = lookup.unreflect(clsRegionIO.getMethod("getPendingWrite",
+                    clsServerLevel, int.class, int.class, clsRegionType));
+        } catch (NoSuchMethodException ignored) {}
+        this.mhGetPendingWrite = tmpPending;
 
         this.mhNewChunkPos = lookup.unreflectConstructor(clsChunkPos.getConstructor(int.class, int.class));
         this.mhNewBlockPos = lookup.unreflectConstructor(clsBlockPos.getConstructor(int.class, int.class, int.class));
@@ -257,8 +292,10 @@ final class MoonriseHandles {
         this.mhStructureCheckOnLoad = lookup.unreflect(clsStructCheck.getMethod("onStructureLoad", clsChunkPos, Map.class));
         this.fLoadedChunksSafe = clsStructCheck.getDeclaredField("loadedChunksSafe");
         this.fLoadedChunksSafe.setAccessible(true);
-        this.mhSyncMapCompute = lookup.unreflect(Class.forName("ca.spottedleaf.moonrise.common.map.SynchronisedLong2ObjectMap")
-                .getMethod("compute", long.class, BiFunction.class));
+        Class<?> clsSyncMap = this.fLoadedChunksSafe.getType();
+        Method mSyncCompute = clsSyncMap.getDeclaredMethod("compute", long.class, BiFunction.class);
+        mSyncCompute.setAccessible(true);
+        this.mhSyncMapCompute = lookup.unreflect(mSyncCompute);
         Field tmpNoStarts = null;
         try { tmpNoStarts = clsStructCheck.getDeclaredField("chunksWithoutStartsInStorage"); tmpNoStarts.setAccessible(true); }
         catch (NoSuchFieldException ignored) {}
@@ -274,22 +311,39 @@ final class MoonriseHandles {
         this.mhGetMobsAt = lookup.unreflect(tmpGetMobs);
         this.getMobsAtUsesLevel = usesLvl;
         this.mhLevelGetBiome = lookup.unreflect(clsServerLevel.getMethod("getBiome", clsBlockPos));
-        this.mhCreateStructures = lookup.unreflect(clsChunkGen.getMethod("createStructures",
-                Class.forName("net.minecraft.core.RegistryAccess"),
-                Class.forName("net.minecraft.world.level.chunk.ChunkGeneratorStructureState"),
-                clsStructMgr, clsChunkAccess,
-                Class.forName("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager"),
-                Class.forName("net.minecraft.resources.ResourceKey")));
+        Method mCreate;
+        boolean hasDim;
+        try {
+            mCreate = clsChunkGen.getMethod("createStructures",
+                    Class.forName("net.minecraft.core.RegistryAccess"),
+                    Class.forName("net.minecraft.world.level.chunk.ChunkGeneratorStructureState"),
+                    clsStructMgr, clsChunkAccess,
+                    Class.forName("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager"),
+                    Class.forName("net.minecraft.resources.ResourceKey"));
+            hasDim = true;
+        } catch (NoSuchMethodException e) {
+            mCreate = clsChunkGen.getMethod("createStructures",
+                    Class.forName("net.minecraft.core.RegistryAccess"),
+                    Class.forName("net.minecraft.world.level.chunk.ChunkGeneratorStructureState"),
+                    clsStructMgr, clsChunkAccess,
+                    Class.forName("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager"));
+            hasDim = false;
+        }
+        this.mhCreateStructures = lookup.unreflect(mCreate);
+        this.createStructuresHasDimension = hasDim;
 
         Class<?> clsScanAccess = Class.forName("net.minecraft.world.level.chunk.storage.ChunkScanAccess");
         Class<?> clsStreamVisitor = Class.forName("net.minecraft.nbt.StreamTagVisitor");
         this.mhScanChunk = lookup.unreflect(clsScanAccess.getMethod("scanChunk", clsChunkPos, clsStreamVisitor));
         this.clsFieldSelector = Class.forName("net.minecraft.nbt.visitors.FieldSelector");
         Class<?> clsTagType = Class.forName("net.minecraft.nbt.TagType");
-        this.ctorFieldSelector = clsFieldSelector.getConstructor(clsTagType, String.class);
+        Constructor<?> ctorFS = clsFieldSelector.getConstructor(clsTagType, String.class);
         Class<?> clsCollectFields = Class.forName("net.minecraft.nbt.visitors.CollectFields");
-        this.ctorCollectFields = clsCollectFields.getConstructor(Array.newInstance(clsFieldSelector, 0).getClass());
-        this.compoundTagType = clsCompoundTag.getField("TYPE").get(null);
+        Object compoundType = clsCompoundTag.getField("TYPE").get(null);
+        Object fsArr = Array.newInstance(clsFieldSelector, 1);
+        Array.set(fsArr, 0, ctorFS.newInstance(compoundType, "structures"));
+        this.structuresFieldSelectorArray = fsArr;
+        this.mhNewCollectFields = lookup.unreflectConstructor(clsCollectFields.getConstructor(fsArr.getClass()));
         this.mhCollectFieldsResult = lookup.unreflect(clsCollectFields.getMethod("getResult"));
 
         this.mhWeightedUnwrap = lookup.unreflect(tmpGetMobs.getReturnType().getMethod("unwrap"));
