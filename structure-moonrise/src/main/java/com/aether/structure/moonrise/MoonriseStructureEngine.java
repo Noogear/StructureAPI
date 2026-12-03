@@ -10,6 +10,8 @@ import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.ServicePriority;
 
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Public entry point of the Paper/Folia implementation.
@@ -21,6 +23,8 @@ import java.util.Map;
  * the single host ASM proxy and publishing the shared bridge.</p>
  */
 public final class MoonriseStructureEngine {
+
+    private static final Set<String> ACQUIRED_PLUGINS = ConcurrentHashMap.newKeySet();
 
     private MoonriseStructureEngine() {}
 
@@ -34,14 +38,23 @@ public final class MoonriseStructureEngine {
      * @throws Exception if runtime handles cannot be resolved
      */
     public static synchronized StructureAPI acquireOrCreate(Plugin plugin) throws Exception {
+        String pluginName = plugin.getName();
         if (StructureAPI.Provider.isRegistered()) {
-            return StructureAPI.Provider.get();
+            StructureAPI existing = StructureAPI.Provider.get();
+            if (ACQUIRED_PLUGINS.add(pluginName) && existing.overlays() instanceof MoonriseOverlayBackend host) {
+                host.retainShared();
+            }
+            return existing;
         }
         RegisteredServiceProvider<StructureAPI> svc =
                 Bukkit.getServicesManager().getRegistration(StructureAPI.class);
         if (svc != null && svc.getProvider() != null) {
-            StructureAPI.Provider.registerIfAbsent(svc.getProvider());
-            return svc.getProvider();
+            StructureAPI provider = svc.getProvider();
+            StructureAPI.Provider.registerIfAbsent(provider);
+            if (ACQUIRED_PLUGINS.add(pluginName) && provider.overlays() instanceof MoonriseOverlayBackend host) {
+                host.retainShared();
+            }
+            return provider;
         }
 
         MoonriseHandles handles = new MoonriseHandles();
@@ -53,6 +66,7 @@ public final class MoonriseStructureEngine {
                     .persistence(new MoonrisePersistenceBackend(plugin, handles, 64))
                     .blocks(NoOpBlockBackend.INSTANCE)
                     .build();
+            ACQUIRED_PLUGINS.add(pluginName);
             StructureAPI.Provider.registerIfAbsent(bridged);
             return bridged;
         }
@@ -63,6 +77,7 @@ public final class MoonriseStructureEngine {
                 .persistence(new MoonrisePersistenceBackend(plugin, handles, 64))
                 .blocks(NoOpBlockBackend.INSTANCE)
                 .build();
+        ACQUIRED_PLUGINS.add(pluginName);
         System.getProperties().putIfAbsent(MoonriseOverlayBackend.SHARED_BRIDGE_KEY, hostOverlay.exportSharedBridge());
         Bukkit.getServicesManager().register(StructureAPI.class, host, plugin, ServicePriority.Normal);
         StructureAPI.Provider.registerIfAbsent(host);
@@ -71,28 +86,36 @@ public final class MoonriseStructureEngine {
 
     /**
      * Releases resources held by {@code plugin} on shutdown: cleans up its owned overlay rules,
-     * decrements the shared proxy reference count (uninstalling the ASM proxy when the last user
-     * exits), and unregisters Bukkit service / provider entries owned by {@code plugin}.
+     * decrements the shared proxy reference count (uninstalling the ASM proxy and unregistering
+     * {@link StructureAPI.Provider} only when the last user exits), and unregisters Bukkit services
+     * owned by {@code plugin}.
      *
      * @param plugin shutting-down plugin
      */
     public static synchronized void release(Plugin plugin) {
+        String pluginName = plugin.getName();
+        boolean wasAcquired = ACQUIRED_PLUGINS.remove(pluginName);
+        int remaining = ACQUIRED_PLUGINS.size();
         try {
             if (StructureAPI.Provider.isRegistered()) {
                 StructureAPI api = StructureAPI.Provider.get();
                 OverlayBackend ov = api.overlays();
-                ov.clearOwnerAllWorlds(plugin.getName());
-                if (ov instanceof MoonriseOverlayBackend host) {
-                    host.releaseShared();
-                } else if (ov instanceof BridgedOverlayBackend client) {
-                    client.releaseShared();
+                ov.clearOwnerAllWorlds(pluginName);
+                if (wasAcquired) {
+                    if (ov instanceof MoonriseOverlayBackend host) {
+                        remaining = host.releaseShared();
+                    } else if (ov instanceof BridgedOverlayBackend client) {
+                        client.releaseShared();
+                    }
                 }
             }
         } catch (Throwable ignored) {}
         try {
             Bukkit.getServicesManager().unregisterAll(plugin);
         } catch (Throwable ignored) {}
-        StructureAPI.Provider.unregister();
+        if (ACQUIRED_PLUGINS.isEmpty() && remaining <= 0) {
+            StructureAPI.Provider.unregister();
+        }
     }
 
     /**

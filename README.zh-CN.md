@@ -31,7 +31,7 @@ StructureAPI 提供**临时覆盖（Overlay）**与**永久修改（Edit）**两
 | **永久模式 · 热区块 (`HOT`)** | 内存中的 `ChunkAccess`（标记未保存，随原版落盘） | 已在内存中 | **永久生效** | **永久生效** | 在线玩家附近或已加载区域的永久结构改造 |
 | **永久模式 · 冷区块 (`COLD`)** | 磁盘 `.mca` 区域文件（经 `MoonriseRegionFileIO` 非阻塞异步读写 NBT） | **否** | **永久生效** | **永久生效** | 大范围无人区批改，不触发区块加载 |
 
-- **冷热自动分流**：永久模式下通过 Moonrise `ChunkHolderManager` 判定区块状态——热区块逐区块派发至所属 `RegionScheduler` 安全修改，冷区块进入非阻塞异步 IO 队列且同区块自动串行防覆盖；也可通过 `.memoryOnly()` / `.diskOnly()` 手动限定通道。
+- **冷热自动分流与区域聚簇**：永久模式下通过 Moonrise `ChunkHolderManager` 判定区块状态——热区块派发至所属 `RegionScheduler` 安全修改，冷区块提交前自动按 `.mca` 区域（`ChunkCoord.REGION_ORDER`）排序进入非阻塞异步 IO 队列，同区块自动串行防覆盖；也可通过 `.memoryOnly()` / `.diskOnly()` 手动限定通道。
 - **冷热竞争晋升（Race Promotion）**：若冷区块在异步 IO 期间恰好被加载进内存，引擎会自动将本次修改晋升到该区块的 `RegionScheduler` 线程完成热写入，避免内存与磁盘状态撕裂。
 - **多插件单层共享代理**：独立部署或被多个插件 Shade + relocate 时，均通过三级探测（`Provider` → `ServicesManager` → JVM 共享分发器）保证每个世界仅挂载 **1 层 ASM 代理**，无覆盖区块 O(1) 快速返回。
 
@@ -207,16 +207,19 @@ BlockMutationBackend safeBlocks = new BlockMutationBackend() {
 };
 ```
 
-### 5. 多线程批量预生成 / 批改：按区域分批 + 滑窗限流
+### 5. 多线程批量预生成 / 批改：内置空间聚簇切分 + 滑窗限流
 
 ```java
-// ❌ 错误：把几万个未生成区块一次全塞进单次 apply()，容易撑爆 ProtoChunk 内存队列；
-//         或对同一批区块开多线程重复提交（同区块自动串行，无加速收益）
+// ❌ 错误：把几万个未生成区块一次塞进单次 apply() 会推高 ProtoChunk 内存；
+//         多个线程重复提交重叠区块会触发同区块串行，无加速收益
 
-// ✅ 正确：在异步线程中按 8×8 / 16×16 互不重叠的区块簇切分批次，用信号量控制并发批次数
-Semaphore inflight = new Semaphore(4); // 控制同时在飞的批次数，避免内存抖动
+// ✅ 正确：用内置 ChunkCoord.splitByGrid(..., 3)（8×8）或 splitByRegion(...)（32×32）切分互不重叠簇，
+//         配合信号量控制同时在飞的批次数
+List<List<ChunkCoord>> batches = ChunkCoord.splitByGrid(allTargetChunks, 3);
+Semaphore inflight = new Semaphore(2); // 每批 64 区块，最多约 128 区块并发在飞
+
 Bukkit.getAsyncScheduler().runNow(plugin, task -> {
-    for (List<ChunkCoord> batch : regionClusteredBatches) {
+    for (List<ChunkCoord> batch : batches) {
         inflight.acquireUninterruptibly();
         StructureAPI.of(world, batch)
             .edit()
@@ -260,6 +263,5 @@ python3 tools/mca_structure_tool.py inject \
   --structure minecraft:monument \
   --box 64,39,64,79,61,79
 ```
----
 
 **[English](README.md)**

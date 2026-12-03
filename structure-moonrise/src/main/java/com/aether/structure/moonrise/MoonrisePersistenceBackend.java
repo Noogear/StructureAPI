@@ -217,17 +217,7 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
             long originKey = origin.packed();
 
             for (ChunkCoord cc : resetColdChunks) {
-                world.getChunkAtAsync(cc.x(), cc.z(), false).whenComplete((chunk, err) -> {
-                    if (err != null || chunk == null) { skippedCount.incrementAndGet(); tickDone.run(); return; }
-                    Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                        try {
-                            Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                            Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
-                            if (ca != null) { applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op); hotCount.incrementAndGet(); }
-                            else skippedCount.incrementAndGet();
-                        } catch (Throwable t) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
-                    });
-                });
+                loadAndApplyOnRegion(world, serverLevel, holderMgr, cc, scope, origin, op, false, hotCount, skippedCount, tickDone);
             }
 
             for (List<ChunkCoord> batch : hotByBucket.values()) {
@@ -243,17 +233,7 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                                 dispatchColdSerialized(world, serverLevel, holderMgr, cc, scope, origin, originKey, box, op, generateMissingChunks, null, hotCount, coldCount, raceCount, skippedCount, tickDone);
                                 continue;
                             } else if (op instanceof MutationOp.ResetVanilla) {
-                                world.getChunkAtAsync(cc.x(), cc.z(), false).whenComplete((chunk, err) -> {
-                                    if (err != null || chunk == null) { skippedCount.incrementAndGet(); tickDone.run(); return; }
-                                    Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                                        try {
-                                            Object h2 = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                                            Object ca2 = h2 != null ? h.mhHolderCurrentChunk.invoke(h2) : null;
-                                            if (ca2 != null) { applyHotOp(serverLevel, ca2, cc.x(), cc.z(), scope, origin, op); hotCount.incrementAndGet(); }
-                                            else skippedCount.incrementAndGet();
-                                        } catch (Throwable ignored) { skippedCount.incrementAndGet(); } finally { tickDone.run(); }
-                                    });
-                                });
+                                loadAndApplyOnRegion(world, serverLevel, holderMgr, cc, scope, origin, op, false, hotCount, skippedCount, tickDone);
                                 continue;
                             } else { skippedCount.incrementAndGet(); handled = true; }
                         } catch (Throwable t) { skippedCount.incrementAndGet(); handled = true; }
@@ -263,6 +243,7 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
             }
 
             if (!coldChunks.isEmpty()) {
+                if (coldChunks.size() > 1) coldChunks.sort(ChunkCoord.REGION_ORDER);
                 AsyncLimiter limiter = new AsyncLimiter(maxConcurrentColdIo);
                 for (ChunkCoord cc : coldChunks) {
                     dispatchColdSerialized(world, serverLevel, holderMgr, cc, scope, origin, originKey, box, op, generateMissingChunks, limiter, hotCount, coldCount, raceCount, skippedCount, tickDone);
@@ -300,6 +281,34 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
         }
     }
 
+    private void loadAndApplyOnRegion(World world, Object serverLevel, Object holderMgr, ChunkCoord cc,
+                                      StructureScope scope, ChunkCoord origin, MutationOp op, boolean generate,
+                                      AtomicInteger successCounter, AtomicInteger skipCounter, Runnable onComplete) {
+        world.getChunkAtAsync(cc.x(), cc.z(), generate).whenComplete((chunk, err) -> {
+            if (err != null || chunk == null) {
+                if (skipCounter != null) skipCounter.incrementAndGet();
+                onComplete.run();
+                return;
+            }
+            Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
+                try {
+                    Object holder = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
+                    Object ca = holder != null ? h.mhHolderCurrentChunk.invoke(holder) : null;
+                    if (ca != null) {
+                        applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op);
+                        if (successCounter != null) successCounter.incrementAndGet();
+                    } else if (skipCounter != null) {
+                        skipCounter.incrementAndGet();
+                    }
+                } catch (Throwable ignored) {
+                    if (skipCounter != null) skipCounter.incrementAndGet();
+                } finally {
+                    onComplete.run();
+                }
+            });
+        });
+    }
+
     private void dispatchColdSerialized(World world, Object serverLevel, Object holderMgr, ChunkCoord cc,
                                         StructureScope scope, ChunkCoord origin, long originKey, StructureBox box,
                                         MutationOp op, boolean generateMissingChunks, AsyncLimiter limiter,
@@ -325,21 +334,8 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                             boolean legacyExists = !shouldGenerate && h.isLegacyPaperIo && isChunkGeneratedSafe(world, cc);
                             if (shouldGenerate || legacyExists) {
                                 inFlightCold.remove(fkey);
-                                world.getChunkAtAsync(cc.x(), cc.z(), shouldGenerate).whenComplete((chunk, genErr) -> {
-                                    if (genErr != null || chunk == null) { skippedCount.incrementAndGet(); release.run(); return; }
-                                    Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                                        try {
-                                            Object h2 = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                                            Object ca2 = h2 != null ? h.mhHolderCurrentChunk.invoke(h2) : null;
-                                            if (ca2 != null) {
-                                                applyHotOp(serverLevel, ca2, cc.x(), cc.z(), scope, origin, op);
-                                                if (shouldGenerate) hotCount.incrementAndGet();
-                                                else raceCount.incrementAndGet();
-                                            } else skippedCount.incrementAndGet();
-                                        } catch (Throwable ignored) { skippedCount.incrementAndGet(); }
-                                        finally { release.run(); }
-                                    });
-                                });
+                                loadAndApplyOnRegion(world, serverLevel, holderMgr, cc, scope, origin, op, shouldGenerate,
+                                        shouldGenerate ? hotCount : raceCount, skippedCount, release);
                                 return;
                             }
                             inFlightCold.remove(fkey); skippedCount.incrementAndGet(); release.run(); return;
@@ -356,17 +352,7 @@ final class MoonrisePersistenceBackend implements PersistenceBackend, Listener {
                                             applyHotOp(serverLevel, ca, cc.x(), cc.z(), scope, origin, op);
                                             release.run();
                                         } else {
-                                            world.getChunkAtAsync(cc.x(), cc.z(), false).whenComplete((chunk, loadErr) -> {
-                                                if (loadErr != null || chunk == null) { release.run(); return; }
-                                                Bukkit.getRegionScheduler().execute(plugin, world, cc.x(), cc.z(), () -> {
-                                                    try {
-                                                        Object h3 = h.mhGetChunkHolder.invoke(holderMgr, cc.x(), cc.z());
-                                                        Object ca3 = h3 != null ? h.mhHolderCurrentChunk.invoke(h3) : null;
-                                                        if (ca3 != null) applyHotOp(serverLevel, ca3, cc.x(), cc.z(), scope, origin, op);
-                                                    } catch (Throwable ignored) {}
-                                                    finally { release.run(); }
-                                                });
-                                            });
+                                            loadAndApplyOnRegion(world, serverLevel, holderMgr, cc, scope, origin, op, false, null, null, release);
                                         }
                                     } catch (Throwable ignored) { release.run(); }
                                 });

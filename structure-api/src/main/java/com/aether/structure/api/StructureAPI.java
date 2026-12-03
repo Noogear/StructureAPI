@@ -12,6 +12,7 @@ import org.bukkit.entity.SpawnCategory;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Modern, fluent, stateless StructureAPI 1.0.0 entrypoint.
@@ -41,7 +42,7 @@ public interface StructureAPI {
      */
     final class Provider {
 
-        private static volatile StructureAPI instance;
+        private static final AtomicReference<StructureAPI> INSTANCE = new AtomicReference<>();
 
         private Provider() {}
 
@@ -50,14 +51,14 @@ public interface StructureAPI {
          *
          * @param api implementation to expose; must not be {@code null}
          */
-        public static void register(StructureAPI api) { instance = Objects.requireNonNull(api); }
+        public static void register(StructureAPI api) { INSTANCE.set(Objects.requireNonNull(api)); }
 
         /**
          * Whether an implementation is currently registered.
          *
          * @return {@code true} if {@link #get()} will succeed
          */
-        public static boolean isRegistered() { return instance != null; }
+        public static boolean isRegistered() { return INSTANCE.get() != null; }
 
         /**
          * Atomically registers {@code api} only if no implementation is registered yet.
@@ -65,15 +66,12 @@ public interface StructureAPI {
          * @param api implementation to install if absent
          * @return {@code true} if installed, {@code false} if one was already registered
          */
-        public static synchronized boolean registerIfAbsent(StructureAPI api) {
-            Objects.requireNonNull(api);
-            if (instance != null) return false;
-            instance = api;
-            return true;
+        public static boolean registerIfAbsent(StructureAPI api) {
+            return INSTANCE.compareAndSet(null, Objects.requireNonNull(api));
         }
 
         /** Removes the current implementation, after which {@link #get()} throws. */
-        public static void unregister() { instance = null; }
+        public static void unregister() { INSTANCE.set(null); }
 
         /**
          * Returns the registered implementation.
@@ -82,7 +80,7 @@ public interface StructureAPI {
          * @throws IllegalStateException if nothing has been registered yet
          */
         public static StructureAPI get() {
-            StructureAPI api = instance;
+            StructureAPI api = INSTANCE.get();
             if (api == null) throw new IllegalStateException("StructureAPI is not registered.");
             return api;
         }

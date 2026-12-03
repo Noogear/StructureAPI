@@ -40,6 +40,42 @@ public final class StructureScope {
     public int chunkCount() { return chunks.size(); }
 
     /**
+     * Partitions this scope's chunks into non-overlapping {@code (2^gridShift) x (2^gridShift)}
+     * spatially local batches (e.g. {@code 3} = 8x8, {@code 4} = 16x16, {@code 5} = 32x32).
+     *
+     * @param gridShift bit shift defining grid cell width ({@code 0..16})
+     * @return immutable list of clustered chunk batches
+     */
+    public List<List<ChunkCoord>> splitByGrid(int gridShift) {
+        return ChunkCoord.splitByGrid(chunks, gridShift);
+    }
+
+    /**
+     * Partitions this scope's chunks into 32x32 {@code .mca} region-aligned batches.
+     *
+     * @return immutable list of region-clustered chunk batches
+     */
+    public List<List<ChunkCoord>> splitByRegion() {
+        return ChunkCoord.splitByRegion(chunks);
+    }
+
+    /**
+     * Splits this scope into spatially local sub-scopes aligned to a
+     * {@code (2^gridShift) x (2^gridShift)} chunk grid, preserving this scope's Y bounds.
+     *
+     * @param gridShift bit shift defining grid cell width ({@code 0..16})
+     * @return immutable list of sub-scopes
+     */
+    public List<StructureScope> splitScopesByGrid(int gridShift) {
+        List<List<ChunkCoord>> batches = splitByGrid(gridShift);
+        List<StructureScope> scopes = new ArrayList<>(batches.size());
+        for (List<ChunkCoord> batch : batches) {
+            scopes.add(chunks(batch, boundingBox.minY(), boundingBox.maxY()));
+        }
+        return List.copyOf(scopes);
+    }
+
+    /**
      * Scope covering a rectangular block region.
      *
      * @param minX minimum block X (inclusive)
