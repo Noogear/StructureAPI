@@ -290,6 +290,9 @@ public final class StructureEngine implements StructureAPI {
         private PersistenceBackend persistence;
         private BlockMutationBackend blocks;
 
+        /** Creates an empty builder; obtain one from {@link StructureEngine#builder()}. */
+        public Builder() {}
+
         /**
          * Sets the temporary overlay backend.
          *

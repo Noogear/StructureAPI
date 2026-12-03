@@ -17,6 +17,9 @@ import java.util.logging.Level;
  */
 public final class StructureAPIPlugin extends JavaPlugin {
 
+    /** Creates the plugin instance; Bukkit instantiates it from {@code plugin.yml}. */
+    public StructureAPIPlugin() {}
+
     /**
      * Acquires the shared engine, or creates and publishes one when this plugin is the first to
      * enable. A failure is logged and leaves the API unregistered, which happens when the server

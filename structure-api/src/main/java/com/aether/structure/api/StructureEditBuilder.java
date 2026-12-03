@@ -103,6 +103,11 @@ public interface StructureEditBuilder {
      */
     default StructureEditBuilder clear() { return remove(null); }
 
-    /** Executes all queued mutations and returns a serializable {@link StructureHandle}. */
+    /**
+     * Executes all queued mutations in call order.
+     *
+     * @return a future completing with a serializable {@link StructureHandle} describing the
+     *         committed target and its metrics
+     */
     CompletableFuture<StructureHandle> apply();
 }
