@@ -25,6 +25,19 @@ Paper / Folia (1.21.4 – 26.3) 的区块结构操作库，支持直接修改内
 StructureAPI.Provider.register(MoonriseStructureEngine.createDefault(plugin));
 ```
 
+## 核心原理速览
+
+StructureAPI 提供**临时覆盖（Overlay）**与**永久修改（Edit）**两种工作模式，后者内部再按区块状态自动分为**热（HOT）**与**冷（COLD）**两条通道：
+
+| 模式 / 通道 | 数据存放位置 | 是否触发区块加载 | 区块卸载重载后 | 关服重启后 | 适用场景 |
+|---|---|---|---|---|---|
+| **临时模式 (`overlay`)** | 世界级 `ServerLevel.structureManager` 的 ASM 代理内存表 | 否 | **继续生效**（规则绑在世界代理上） | 自动清空、零残留 | 临时活动区、无怪安全区、高空海底神殿（`Y > 61`） |
+| **永久模式 · 热区块 (`HOT`)** | 内存中的 `ChunkAccess`（标记未保存，随原版落盘） | 已在内存中 | **永久生效** | **永久生效** | 在线玩家附近或已加载区域的永久结构改造 |
+| **永久模式 · 冷区块 (`COLD`)** | 磁盘 `.mca` 区域文件（经 `MoonriseRegionFileIO` 异步读写 NBT） | **否** | **永久生效** | **永久生效** | 大范围无人区批改，零加载开销 |
+
+- **冷热自动分流**：永久模式下通过 Moonrise `ChunkHolderManager` 判定区块是否驻留内存——热区块派发至对应 `RegionScheduler` 线程安全修改，冷区块走非阻塞异步 IO 队列且同区块自动串行防覆盖；也可通过 `.memoryOnly()` / `.diskOnly()` 手动限定通道。
+- **冷热竞争晋升（Race Promotion）**：若冷区块在异步 IO 读写期间恰好被玩家或插件加载进内存，引擎会自动将本次修改晋升到该区块的 `RegionScheduler` 线程执行热写入，避免磁盘与内存状态撕裂。
+
 ## 基本用法
 
 ### 1. 构造目标 (`StructureTarget`)
@@ -67,7 +80,20 @@ try (OverlayHandle h = StructureAPI.of(chunk).overlay().inject(swampHut)) {
 }
 ```
 
-可用方法：`inject(key)`、`hide(key)`、`replace(from, to)`、`clearAll()`。
+可用方法：`inject(key)`、`hide(key)`、`replace(from, to)`、`clearAll()`，以及可选开关 `visibleToBukkitApi()`（默认关闭；开启后 `Chunk#getStructures()` 与 `World#getStructures(...)` 也能查到/隐藏该临时覆盖）：
+
+```java
+// 一键还原临时覆盖：
+int removed = StructureAPI.of(world, box).overlay().clearScope();    // 仅撤回该区域内规则，返回撤销条数
+boolean restored = StructureAPI.of(world).overlay().restoreVanilla(); // 清空该世界规则并卸载 ASM 代理，还原原版 StructureManager
+int worlds = StructureAPI.Provider.get().overlays().uninstallAll();   // 一键卸载所有世界的 ASM 代理，返回还原世界数
+
+// 可选：让 Paper/Bukkit 的 chunk.getStructures() 也能查到该临时结构
+OverlayHandle visible = StructureAPI.of(world, box)
+    .overlay()
+    .visibleToBukkitApi()
+    .inject(swampHut);
+```
 
 ### 3. 永久修改（热/冷区块自动分流）
 

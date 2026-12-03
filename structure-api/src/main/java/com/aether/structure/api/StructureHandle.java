@@ -24,5 +24,11 @@ public interface StructureHandle {
 
     /** Serializes this handle's target descriptor into a compact byte[]. */
     byte[] toBytes();
+
+    /**
+     * Serializes this handle into a Base64 string, for storage in text formats such as YAML.
+     *
+     * @return the Base64-encoded handle
+     */
     default String toBase64() { return Base64.getEncoder().encodeToString(toBytes()); }
 }

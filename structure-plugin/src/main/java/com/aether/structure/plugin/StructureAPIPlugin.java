@@ -30,7 +30,7 @@ public final class StructureAPIPlugin extends JavaPlugin {
 
     /** Clears every overlay rule and unregisters the API. */
     @Override public void onDisable() {
-        try { StructureAPI.Provider.get().overlays().clearAll(); } catch (Throwable ignored) {}
+        try { StructureAPI.Provider.get().overlays().uninstallAll(); } catch (Throwable ignored) {}
         StructureAPI.Provider.unregister();
     }
 }

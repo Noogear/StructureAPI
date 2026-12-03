@@ -23,47 +23,61 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes {
     private static volatile Class<?> generatedProxyClass;
+    private static volatile Field cachedServerLevelStructMgrField;
+    private record InstalledProxy(Object serverLevel, Object originalManager, StructureOverlayHook hook) {}
     private final MoonriseHandles h;
-    private final Map<String, StructureOverlayHook> hooksByWorld = new ConcurrentHashMap<>();
+    private final Map<String, InstalledProxy> installedByWorld = new ConcurrentHashMap<>();
 
     MoonriseOverlayBackend(Plugin plugin, MoonriseHandles handles) {
         this.h = Objects.requireNonNull(handles);
         Bukkit.getPluginManager().registerEvents(this, plugin);
     }
 
-    @EventHandler public void onWorldUnload(WorldUnloadEvent event) { hooksByWorld.remove(event.getWorld().getName()); }
+    @EventHandler public void onWorldUnload(WorldUnloadEvent event) { uninstall(event.getWorld()); }
 
     @Override public OverlayHandle inject(World world, NamespacedKey key, StructureBox boxOrNull) {
+        return inject(world, key, boxOrNull, false);
+    }
+
+    @Override public OverlayHandle inject(World world, NamespacedKey key, StructureBox boxOrNull, boolean visibleToBukkitApi) {
         try {
             StructureOverlayHook hook = installOrGet(world);
             Object nms = resolveNms(key);
             StructureBox startBox = boxOrNull != null ? boxOrNull : worldBounds(world);
-            long id = hook.addInjectRule(nms, buildSyntheticStart(nms, startBox), boxOrNull);
+            long id = hook.addInjectRule(nms, buildSyntheticStart(nms, startBox), boxOrNull, visibleToBukkitApi);
             return singleHandle(world, hook, id, startBox);
         } catch (Throwable t) { throw new RuntimeException(t); }
     }
 
     @Override public OverlayHandle hide(World world, NamespacedKey key, StructureBox boxOrNull) {
+        return hide(world, key, boxOrNull, false);
+    }
+
+    @Override public OverlayHandle hide(World world, NamespacedKey key, StructureBox boxOrNull, boolean visibleToBukkitApi) {
         try {
             StructureOverlayHook hook = installOrGet(world);
-            long id = hook.addHideRule(resolveNms(key), boxOrNull);
+            long id = hook.addHideRule(resolveNms(key), boxOrNull, visibleToBukkitApi);
             return singleHandle(world, hook, id, boxOrNull != null ? boxOrNull : worldBounds(world));
         } catch (Throwable t) { throw new RuntimeException(t); }
     }
 
     @Override public OverlayHandle replace(World world, NamespacedKey fromKey, NamespacedKey toKey, StructureBox boxOrNull) {
+        return replace(world, fromKey, toKey, boxOrNull, false);
+    }
+
+    @Override public OverlayHandle replace(World world, NamespacedKey fromKey, NamespacedKey toKey, StructureBox boxOrNull, boolean visibleToBukkitApi) {
         try {
             StructureOverlayHook hook = installOrGet(world);
-            long hideId = fromKey != null ? hook.addHideRule(resolveNms(fromKey), boxOrNull) : -1L;
+            long hideId = fromKey != null ? hook.addHideRule(resolveNms(fromKey), boxOrNull, visibleToBukkitApi) : -1L;
             Object nmsTo = resolveNms(toKey);
             StructureBox startBox = boxOrNull != null ? boxOrNull : worldBounds(world);
-            long addId = hook.addInjectRule(nmsTo, buildSyntheticStart(nmsTo, startBox), boxOrNull);
+            long addId = hook.addInjectRule(nmsTo, buildSyntheticStart(nmsTo, startBox), boxOrNull, visibleToBukkitApi);
             AtomicBoolean active = new AtomicBoolean(true);
             return new OverlayHandle() {
                 @Override public long id() { return addId; }
                 @Override public World world() { return world; }
                 @Override public StructureBox bounds() { return startBox; }
-                @Override public boolean isActive() { return active.get(); }
+                @Override public boolean isActive() { return active.get() && hook.isRuleActive(addId); }
                 @Override public void revoke() {
                     if (active.compareAndSet(true, false)) {
                         hook.removeRuleById(addId);
@@ -74,8 +88,56 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
         } catch (Throwable t) { throw new RuntimeException(t); }
     }
 
-    @Override public void clearWorld(World world) { StructureOverlayHook hook = hooksByWorld.get(world.getName()); if (hook != null) hook.clearAll(); }
-    @Override public void clearAll() { hooksByWorld.values().forEach(StructureOverlayHook::clearAll); }
+    @Override public void clearWorld(World world) {
+        InstalledProxy p = installedByWorld.get(world.getName());
+        if (p != null) p.hook().clearAll();
+    }
+
+    @Override public void clearAll() {
+        installedByWorld.values().forEach(p -> p.hook().clearAll());
+    }
+
+    @Override public int clearBox(World world, StructureBox boxOrNull) {
+        InstalledProxy p = installedByWorld.get(world.getName());
+        if (p == null) return 0;
+        return p.hook().removeRulesIntersecting(boxOrNull);
+    }
+
+    @Override public boolean uninstall(World world) {
+        InstalledProxy p = installedByWorld.remove(world.getName());
+        if (p == null) return false;
+        p.hook().clearAll();
+        try {
+            Field f = getServerLevelStructMgrField();
+            f.set(p.serverLevel(), p.originalManager());
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    @Override public int uninstallAll() {
+        int count = 0;
+        for (String name : new ArrayList<>(installedByWorld.keySet())) {
+            InstalledProxy p = installedByWorld.remove(name);
+            if (p != null) {
+                p.hook().clearAll();
+                try {
+                    Field f = getServerLevelStructMgrField();
+                    f.set(p.serverLevel(), p.originalManager());
+                } catch (Throwable ignored) {}
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static Field getServerLevelStructMgrField() throws Exception {
+        Field f = cachedServerLevelStructMgrField;
+        if (f != null) return f;
+        f = Class.forName("net.minecraft.server.level.ServerLevel").getDeclaredField("structureManager");
+        f.setAccessible(true);
+        cachedServerLevelStructMgrField = f;
+        return f;
+    }
 
     private static StructureBox worldBounds(World w) { return new StructureBox(-30_000_000, w.getMinHeight(), -30_000_000, 30_000_000, w.getMaxHeight() - 1, 30_000_000); }
 
@@ -85,18 +147,16 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
             @Override public long id() { return id; }
             @Override public World world() { return world; }
             @Override public StructureBox bounds() { return box; }
-            @Override public boolean isActive() { return active.get(); }
+            @Override public boolean isActive() { return active.get() && hook.isRuleActive(id); }
             @Override public void revoke() { if (active.compareAndSet(true, false)) hook.removeRuleById(id); }
         };
     }
 
     private StructureOverlayHook installOrGet(World world) {
-        return hooksByWorld.computeIfAbsent(world.getName(), name -> {
+        return installedByWorld.computeIfAbsent(world.getName(), name -> {
             try {
                 Object serverLevel = h.mhWorldHandle.invoke(world);
-                Class<?> clsServerLevel = Class.forName("net.minecraft.server.level.ServerLevel");
-                Field fStructMgr = clsServerLevel.getDeclaredField("structureManager");
-                fStructMgr.setAccessible(true);
+                Field fStructMgr = getServerLevelStructMgrField();
                 Object origMgr = fStructMgr.get(serverLevel);
                 Class<?> clsStructMgr = Class.forName("net.minecraft.world.level.StructureManager");
                 Field fLevel = clsStructMgr.getDeclaredField("level"), fWorldOpts = clsStructMgr.getDeclaredField("worldOptions"), fStructCheck = clsStructMgr.getDeclaredField("structureCheck");
@@ -105,9 +165,9 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
                 StructureOverlayHook hook = new StructureOverlayHook(h);
                 Constructor<?> ctor = proxyCls.getConstructor(Class.forName("net.minecraft.world.level.LevelAccessor"), Class.forName("net.minecraft.world.level.levelgen.WorldOptions"), Class.forName("net.minecraft.world.level.levelgen.structure.StructureCheck"), StructureOverlayHook.class);
                 fStructMgr.set(serverLevel, ctor.newInstance(fLevel.get(origMgr), fWorldOpts.get(origMgr), fStructCheck.get(origMgr), hook));
-                return hook;
+                return new InstalledProxy(serverLevel, origMgr, hook);
             } catch (Throwable t) { throw new RuntimeException("Failed to install overlay on " + name, t); }
-        });
+        }).hook();
     }
 
     private static synchronized Class<?> getOrGenerateProxyClass(Class<?> clsStructMgr) throws Exception {
@@ -152,6 +212,41 @@ final class MoonriseOverlayBackend implements OverlayBackend, Listener, Opcodes 
         mv.visitVarInsn(ALOAD, 1); mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/core/BlockPos", "getZ", "()I", false);
         mv.visitVarInsn(ALOAD, 2); mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onGetStructureAtCoords", "(Ljava/lang/Object;IIILjava/lang/Object;)Ljava/lang/Object;", false);
         mv.visitTypeInsn(CHECKCAST, "net/minecraft/world/level/levelgen/structure/StructureStart"); mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
+        boolean hasIntStarts = false;
+        try { clsStructMgr.getMethod("startsForStructure", int.class, int.class, java.util.function.Predicate.class); hasIntStarts = true; } catch (NoSuchMethodException ignored) {}
+        if (hasIntStarts) {
+            String startsIntDesc = "(IILjava/util/function/Predicate;)Ljava/util/List;";
+            mv = cw.visitMethod(ACC_PUBLIC, "startsForStructure", startsIntDesc, null, null);
+            mv.visitCode();
+            mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, genName, "hook", hookDesc);
+            mv.visitVarInsn(ALOAD, 0); mv.visitVarInsn(ILOAD, 1); mv.visitVarInsn(ILOAD, 2); mv.visitVarInsn(ALOAD, 3);
+            mv.visitMethodInsn(INVOKESPECIAL, superName, "startsForStructure", startsIntDesc, false);
+            mv.visitVarInsn(ILOAD, 1); mv.visitVarInsn(ILOAD, 2); mv.visitVarInsn(ALOAD, 3);
+            mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onStartsForStructure", "(Ljava/util/List;IILjava/util/function/Predicate;)Ljava/util/List;", false);
+            mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
+        } else {
+            boolean chunkPosIsRecord = false;
+            try { Class.forName("net.minecraft.world.level.ChunkPos").getMethod("x"); chunkPosIsRecord = true; } catch (NoSuchMethodException ignored) {}
+            String startsDesc = "(Lnet/minecraft/world/level/ChunkPos;Ljava/util/function/Predicate;)Ljava/util/List;";
+            mv = cw.visitMethod(ACC_PUBLIC, "startsForStructure", startsDesc, null, null);
+            mv.visitCode();
+            mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, genName, "hook", hookDesc);
+            mv.visitVarInsn(ALOAD, 0); mv.visitVarInsn(ALOAD, 1); mv.visitVarInsn(ALOAD, 2);
+            mv.visitMethodInsn(INVOKESPECIAL, superName, "startsForStructure", startsDesc, false);
+            mv.visitVarInsn(ALOAD, 1);
+            if (chunkPosIsRecord) {
+                mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/world/level/ChunkPos", "x", "()I", false);
+                mv.visitVarInsn(ALOAD, 1);
+                mv.visitMethodInsn(INVOKEVIRTUAL, "net/minecraft/world/level/ChunkPos", "z", "()I", false);
+            } else {
+                mv.visitFieldInsn(GETFIELD, "net/minecraft/world/level/ChunkPos", "x", "I");
+                mv.visitVarInsn(ALOAD, 1);
+                mv.visitFieldInsn(GETFIELD, "net/minecraft/world/level/ChunkPos", "z", "I");
+            }
+            mv.visitVarInsn(ALOAD, 2);
+            mv.visitMethodInsn(INVOKEVIRTUAL, hookName, "onStartsForStructure", "(Ljava/util/List;IILjava/util/function/Predicate;)Ljava/util/List;", false);
+            mv.visitInsn(ARETURN); mv.visitMaxs(0, 0); mv.visitEnd();
+        }
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
         ClassLoader cl = new ClassLoader(MoonriseOverlayBackend.class.getClassLoader()) { Class<?> define() { return defineClass("com.aether.structure.moonrise.GeneratedOverlayStructureManager", bytes, 0, bytes.length); } };

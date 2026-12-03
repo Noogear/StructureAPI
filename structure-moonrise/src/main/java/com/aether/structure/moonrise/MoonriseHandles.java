@@ -124,6 +124,7 @@ final class MoonriseHandles {
 
     // Cached MethodHandles for overlay hook
     final MethodHandle mhBlockPosGetXExact, mhBlockPosGetYExact, mhBlockPosGetZExact;
+    final MethodHandle mhStartGetStructureExact;
     final Object invalidStart;
 
     MoonriseHandles() throws Exception {
@@ -311,6 +312,7 @@ final class MoonriseHandles {
         this.mhBlockPosGetXExact = lookup.unreflect(clsBlockPos.getMethod("getX")).asType(MethodType.methodType(int.class, Object.class));
         this.mhBlockPosGetYExact = lookup.unreflect(clsBlockPos.getMethod("getY")).asType(MethodType.methodType(int.class, Object.class));
         this.mhBlockPosGetZExact = lookup.unreflect(clsBlockPos.getMethod("getZ")).asType(MethodType.methodType(int.class, Object.class));
+        this.mhStartGetStructureExact = lookup.unreflect(clsStructureStart.getMethod("getStructure")).asType(MethodType.methodType(Object.class, Object.class));
         this.invalidStart = clsStructureStart.getField("INVALID_START").get(null);
 
         this.structureRegistry = RegistryAccess.registryAccess().getRegistry(RegistryKey.STRUCTURE);

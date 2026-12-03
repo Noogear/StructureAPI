@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * In-memory overlay hook invoked by the ASM-generated StructureManager proxy.
@@ -20,10 +21,12 @@ public final class StructureOverlayHook {
     private static final long SYN_Z_MASK = ((long) Integer.MIN_VALUE) << 32;
     private static final int SPATIAL_INDEX_MAX_CHUNKS = 64;
 
-    record AddRule(long id, Object nmsStructure, Object structureStart, StructureBox box, long syntheticKey, boolean indexed) {
+    record AddRule(long id, Object nmsStructure, Object structureStart, StructureBox box, long syntheticKey, boolean indexed, boolean bukkitVisible) {
+        boolean intersectsChunk(int cx, int cz) { return box == null || (cx >= box.minChunkX() && cx <= box.maxChunkX() && cz >= box.minChunkZ() && cz <= box.maxChunkZ()); }
         boolean contains(int x, int y, int z) { return box == null || box.contains(x, y, z); }
     }
-    record HideRule(long id, Object nmsStructure, StructureBox boxOrNull, boolean indexed) {
+    record HideRule(long id, Object nmsStructure, StructureBox boxOrNull, boolean indexed, boolean bukkitVisible) {
+        boolean intersectsChunk(int cx, int cz) { return boxOrNull == null || (cx >= boxOrNull.minChunkX() && cx <= boxOrNull.maxChunkX() && cz >= boxOrNull.minChunkZ() && cz <= boxOrNull.maxChunkZ()); }
         boolean contains(int x, int y, int z) { return boxOrNull == null || boxOrNull.contains(x, y, z); }
     }
 
@@ -45,6 +48,7 @@ public final class StructureOverlayHook {
     private final AtomicLong nextRuleId = new AtomicLong(1);
     private final AtomicInteger nextSynSeq = new AtomicInteger(1);
     private volatile boolean everEmittedSynKey = false;
+    private final AtomicInteger bukkitVisibleCount = new AtomicInteger(0);
 
     private final MethodHandle mhNewLongOpenHashSetExact;
     private final MethodHandle mhLongSetAddExact;
@@ -53,6 +57,7 @@ public final class StructureOverlayHook {
     private final MethodHandle mhLongIterHasNextExact;
     private final MethodHandle mhLongIterNextLongExact;
     private final MethodHandle mhBlockPosGetXExact, mhBlockPosGetYExact, mhBlockPosGetZExact;
+    private final MethodHandle mhStartGetStructureExact;
     private final Object invalidStart;
 
     StructureOverlayHook(MoonriseHandles h) {
@@ -65,6 +70,7 @@ public final class StructureOverlayHook {
         this.mhBlockPosGetXExact = h.mhBlockPosGetXExact;
         this.mhBlockPosGetYExact = h.mhBlockPosGetYExact;
         this.mhBlockPosGetZExact = h.mhBlockPosGetZExact;
+        this.mhStartGetStructureExact = h.mhStartGetStructureExact;
         this.invalidStart = h.invalidStart;
     }
 
@@ -72,12 +78,13 @@ public final class StructureOverlayHook {
         return (int) (k >>> 32) == Integer.MIN_VALUE;
     }
 
-    long addInjectRule(Object nmsStructure, Object start, StructureBox box) {
+    long addInjectRule(Object nmsStructure, Object start, StructureBox box, boolean bukkitVisible) {
         long id = nextRuleId.getAndIncrement();
         int seq = nextSynSeq.getAndIncrement();
         long synKey = SYN_Z_MASK | (seq & 0xFFFFFFFFL);
         boolean indexed = box != null && box.chunkCount() <= SPATIAL_INDEX_MAX_CHUNKS;
-        AddRule r = new AddRule(id, nmsStructure, start, box, synKey, indexed);
+        AddRule r = new AddRule(id, nmsStructure, start, box, synKey, indexed, bukkitVisible);
+        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
 
         synKeyToRule.put(synKey, r);
         everEmittedSynKey = true;
@@ -95,10 +102,11 @@ public final class StructureOverlayHook {
         return id;
     }
 
-    long addHideRule(Object nmsStructure, StructureBox boxOrNull) {
+    long addHideRule(Object nmsStructure, StructureBox boxOrNull, boolean bukkitVisible) {
         long id = nextRuleId.getAndIncrement();
         boolean indexed = boxOrNull != null && boxOrNull.chunkCount() <= SPATIAL_INDEX_MAX_CHUNKS;
-        HideRule r = new HideRule(id, nmsStructure, boxOrNull, indexed);
+        HideRule r = new HideRule(id, nmsStructure, boxOrNull, indexed, bukkitVisible);
+        if (bukkitVisible) bukkitVisibleCount.incrementAndGet();
 
         hideById.put(id, r);
         hideByStruct.computeIfAbsent(nmsStructure, k -> new CopyOnWriteArrayList<>()).add(r);
@@ -117,6 +125,7 @@ public final class StructureOverlayHook {
     void removeRuleById(long id) {
         AddRule ar = addById.remove(id);
         if (ar != null) {
+            if (ar.bukkitVisible()) bukkitVisibleCount.decrementAndGet();
             synKeyToRule.remove(ar.syntheticKey());
             CopyOnWriteArrayList<AddRule> sList = addByStruct.get(ar.nmsStructure());
             if (sList != null) sList.remove(ar);
@@ -138,6 +147,7 @@ public final class StructureOverlayHook {
         }
         HideRule hr = hideById.remove(id);
         if (hr != null) {
+            if (hr.bukkitVisible()) bukkitVisibleCount.decrementAndGet();
             CopyOnWriteArrayList<HideRule> sList = hideByStruct.get(hr.nmsStructure());
             if (sList != null) sList.remove(hr);
             if (hr.indexed()) {
@@ -158,6 +168,34 @@ public final class StructureOverlayHook {
         }
     }
 
+    boolean isRuleActive(long id) {
+        return addById.containsKey(id) || hideById.containsKey(id);
+    }
+
+    private static boolean boxesIntersect(StructureBox a, StructureBox b) {
+        if (a == null || b == null) return true;
+        return a.minX() <= b.maxX() && a.maxX() >= b.minX()
+                && a.minY() <= b.maxY() && a.maxY() >= b.minY()
+                && a.minZ() <= b.maxZ() && a.maxZ() >= b.minZ();
+    }
+
+    int removeRulesIntersecting(StructureBox boxOrNull) {
+        List<Long> toRemove = new ArrayList<>();
+        for (AddRule ar : addById.values()) {
+            if (boxesIntersect(ar.box(), boxOrNull)) toRemove.add(ar.id());
+        }
+        for (HideRule hr : hideById.values()) {
+            if (boxesIntersect(hr.boxOrNull(), boxOrNull)) toRemove.add(hr.id());
+        }
+        int removed = 0;
+        for (Long id : toRemove) {
+            boolean existed = addById.containsKey(id) || hideById.containsKey(id);
+            removeRuleById(id);
+            if (existed) removed++;
+        }
+        return removed;
+    }
+
     void clearAll() {
         addById.clear();
         hideById.clear();
@@ -168,6 +206,7 @@ public final class StructureOverlayHook {
         addByStruct.clear();
         hideByStruct.clear();
         synKeyToRule.clear();
+        bukkitVisibleCount.set(0);
     }
 
     private long maxMatchingHideId(Object nmsStructure, int x, int y, int z) {
@@ -201,7 +240,7 @@ public final class StructureOverlayHook {
 
     /**
      * Proxy callback: coordinate overload of {@link #onGetAllStructuresAt}, consulting only the
-     * chunk-keyed indexes for the queried position.
+     * chunk-keyed and global indexes for the queried position.
      *
      * @param base vanilla result map produced by the super implementation
      * @param x    block X
@@ -359,5 +398,93 @@ public final class StructureOverlayHook {
         if (bestAdd != null && bestAdd.id() > bestHideId) return bestAdd.structureStart();
         if (bestHideId > 0) return invalidStart;
         return baseStart;
+    }
+
+    /**
+     * Proxy callback: applies overlay rules to {@code StructureManager#startsForStructure}, which backs
+     * Paper's {@code Chunk#getStructures()} and {@code World#getStructures(...)} queries.
+     *
+     * <p>Only rules registered with {@code visibleToBukkitApi} take part; all other rules stay invisible
+     * to Bukkit queries. Hidden structures are filtered out and injected ones appended when the supplied
+     * predicate accepts them.</p>
+     *
+     * <p>Fast path: returns {@code base} untouched when no Bukkit-visible rule exists at all.</p>
+     *
+     * @param base      vanilla start list for this chunk
+     * @param cx        chunk X
+     * @param cz        chunk Z
+     * @param predicate vanilla predicate a start must satisfy to be listed
+     * @return the vanilla list, or a filtered and extended copy when a visible rule applies
+     */
+    public List<Object> onStartsForStructure(List<Object> base, int cx, int cz, Predicate<Object> predicate) {
+        if (bukkitVisibleCount.get() <= 0) return base;
+        long ck = ChunkCoord.pack(cx, cz);
+        CopyOnWriteArrayList<AddRule> localAdds = addByChunk.get(ck);
+        CopyOnWriteArrayList<HideRule> localHides = hideByChunk.get(ck);
+        boolean hasLocalAdd = localAdds != null && !localAdds.isEmpty();
+        boolean hasGlobalAdd = !globalAddRules.isEmpty();
+        boolean hasLocalHide = localHides != null && !localHides.isEmpty();
+        boolean hasGlobalHide = !globalHideRules.isEmpty();
+        if (!hasLocalAdd && !hasGlobalAdd && !hasLocalHide && !hasGlobalHide) return base;
+
+        List<Object> out = null;
+        if (!base.isEmpty() && (hasLocalHide || hasGlobalHide)) {
+            for (Object st : base) {
+                Object nmsStruct;
+                try { nmsStruct = mhStartGetStructureExact.invokeExact(st); } catch (Throwable t) { continue; }
+                if (isHiddenForChunk(nmsStruct, cx, cz, localHides, globalHideRules)) {
+                    if (out == null) {
+                        out = new ArrayList<>(base.size());
+                        for (Object prev : base) {
+                            if (prev == st) break;
+                            out.add(prev);
+                        }
+                    }
+                } else if (out != null) {
+                    out.add(st);
+                }
+            }
+        }
+
+        if (hasLocalAdd) out = appendVisibleStarts(base, out, localAdds, cx, cz, predicate, localHides, globalHideRules);
+        if (hasGlobalAdd) out = appendVisibleStarts(base, out, globalAddRules, cx, cz, predicate, localHides, globalHideRules);
+        return out != null ? out : base;
+    }
+
+    private boolean isHiddenForChunk(Object nmsStruct, int cx, int cz, List<HideRule> localHides, List<HideRule> globalHides) {
+        if (localHides != null) {
+            for (HideRule hr : localHides) {
+                if (hr.bukkitVisible() && hr.nmsStructure().equals(nmsStruct) && hr.intersectsChunk(cx, cz)) return true;
+            }
+        }
+        for (HideRule hr : globalHides) {
+            if (hr.bukkitVisible() && hr.nmsStructure().equals(nmsStruct) && hr.intersectsChunk(cx, cz)) return true;
+        }
+        return false;
+    }
+
+    private long maxBukkitHideIdForChunk(Object nmsStruct, int cx, int cz, List<HideRule> localHides, List<HideRule> globalHides) {
+        long maxId = -1L;
+        if (localHides != null) {
+            for (HideRule hr : localHides) {
+                if (hr.bukkitVisible() && hr.nmsStructure().equals(nmsStruct) && hr.intersectsChunk(cx, cz) && hr.id() > maxId) maxId = hr.id();
+            }
+        }
+        for (HideRule hr : globalHides) {
+            if (hr.bukkitVisible() && hr.nmsStructure().equals(nmsStruct) && hr.intersectsChunk(cx, cz) && hr.id() > maxId) maxId = hr.id();
+        }
+        return maxId;
+    }
+
+    private List<Object> appendVisibleStarts(List<Object> base, List<Object> out, List<AddRule> adds, int cx, int cz,
+                                             Predicate<Object> predicate, List<HideRule> localHides, List<HideRule> globalHides) {
+        for (AddRule ar : adds) {
+            if (!ar.bukkitVisible() || !ar.intersectsChunk(cx, cz)) continue;
+            if (predicate != null && !predicate.test(ar.nmsStructure())) continue;
+            if (maxBukkitHideIdForChunk(ar.nmsStructure(), cx, cz, localHides, globalHides) > ar.id()) continue;
+            if (out == null) out = new ArrayList<>(base);
+            out.add(ar.structureStart());
+        }
+        return out;
     }
 }

@@ -28,6 +28,23 @@ or it can bundle `structure-moonrise` into itself and register the engine manual
 StructureAPI.Provider.register(MoonriseStructureEngine.createDefault(plugin));
 ```
 
+## How It Works
+
+StructureAPI supports two modes — **Temporary Overlay** (`overlay`) and **Permanent Edit** (`edit`) — with
+permanent edits automatically routed across **HOT** (in-memory) and **COLD** (on-disk) paths:
+
+| Mode / Path | Where state lives | Loads chunk? | Survives chunk unload/reload? | Survives restart? | Best for |
+|---|---|---|---|---|---|
+| **Temporary (`overlay`)** | In-memory spatial index inside the world-level `ServerLevel.structureManager` ASM proxy | No | **Yes** (bound to the world proxy) | No (zero disk writes) | Temporary events, mob-free zones, sky Ocean Monuments (`Y > 61`) |
+| **Permanent · HOT** | Live `ChunkAccess` in memory (`markUnsaved()` flushes via vanilla save) | Already loaded | **Yes** | **Yes** | Active areas near players |
+| **Permanent · COLD** | `.mca` region files via async `MoonriseRegionFileIO` NBT read/write | **No** | **Yes** | **Yes** | Large-scale offline/unloaded edits with zero chunk-load cost |
+
+- **Automatic HOT/COLD routing**: Moonrise's `ChunkHolderManager` classifies each chunk in O(1) — HOT chunks run on
+  their owning `RegionScheduler`, while COLD chunks use a non-blocking async IO queue serialized per chunk to
+  prevent concurrent lost updates. Use `.memoryOnly()` or `.diskOnly()` to restrict routing explicitly.
+- **Race promotion**: if a COLD chunk is loaded into memory while its disk IO is in flight, the engine
+  automatically promotes the mutation onto the chunk's `RegionScheduler` thread to keep memory and disk consistent.
+
 ## Basic usage
 
 ### 1. Building a target (`StructureTarget`)
@@ -70,7 +87,22 @@ try (OverlayHandle h = StructureAPI.of(chunk).overlay().inject(swampHut)) {
 }
 ```
 
-Available actions: `inject(key)`, `hide(key)`, `replace(from, to)`, `clearAll()`.
+Available actions: `inject(key)`, `hide(key)`, `replace(from, to)`, `clearAll()`, plus the optional
+`visibleToBukkitApi()` toggle (off by default; when enabled, Paper's `Chunk#getStructures()` and
+`World#getStructures(...)` also reflect the temporary overlay):
+
+```java
+// One-click temporary restore:
+int removed = StructureAPI.of(world, box).overlay().clearScope();     // revokes rules intersecting box, returns count
+boolean restored = StructureAPI.of(world).overlay().restoreVanilla(); // clears world rules and uninstalls the ASM proxy
+int worlds = StructureAPI.Provider.get().overlays().uninstallAll();   // uninstalls ASM proxies across all worlds
+
+// Optional: expose this temporary overlay to Paper's chunk.getStructures() API
+OverlayHandle visible = StructureAPI.of(world, box)
+    .overlay()
+    .visibleToBukkitApi()
+    .inject(swampHut);
+```
 
 ### 3. Permanent edit (automatic HOT/COLD routing)
 

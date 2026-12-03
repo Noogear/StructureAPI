@@ -127,10 +127,14 @@ public final class StructureEngine implements StructureAPI {
         @Override public OverlayBuilder overlay() {
             StructureBox overlayBox = (kind == KIND_WORLD) ? null : boxOrNull;
             return new OverlayBuilder() {
-                @Override public OverlayHandle inject(NamespacedKey k) { return overlays.inject(world, k, overlayBox); }
-                @Override public OverlayHandle hide(NamespacedKey k) { return overlays.hide(world, k, overlayBox); }
-                @Override public OverlayHandle replace(NamespacedKey f, NamespacedKey t) { return overlays.replace(world, f, t, overlayBox); }
+                private boolean bukkitVisible = false;
+                @Override public OverlayBuilder visibleToBukkitApi(boolean visible) { this.bukkitVisible = visible; return this; }
+                @Override public OverlayHandle inject(NamespacedKey k) { return overlays.inject(world, k, overlayBox, bukkitVisible); }
+                @Override public OverlayHandle hide(NamespacedKey k) { return overlays.hide(world, k, overlayBox, bukkitVisible); }
+                @Override public OverlayHandle replace(NamespacedKey f, NamespacedKey t) { return overlays.replace(world, f, t, overlayBox, bukkitVisible); }
                 @Override public void clearAll() { overlays.clearWorld(world); }
+                @Override public int clearScope() { return overlays.clearBox(world, overlayBox); }
+                @Override public boolean restoreVanilla() { return overlays.uninstall(world); }
             };
         }
 
